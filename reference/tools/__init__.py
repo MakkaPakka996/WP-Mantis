@@ -53,6 +53,7 @@ from .structural_tools import (
     find_callees,
     get_function_boundary,
 )
+from .wordpress_history_tools import collect_wordpress_plugin_history
 
 TOOLS: dict[str, object] = {
     "read_file": read_file,
@@ -88,4 +89,5 @@ TOOLS: dict[str, object] = {
     "find_callers": find_callers,
     "find_callees": find_callees,
     "get_function_boundary": get_function_boundary,
+    "collect_wordpress_plugin_history": collect_wordpress_plugin_history,
 }

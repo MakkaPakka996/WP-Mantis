@@ -6652,12 +6652,15 @@ async def pipeline(
             db_path,
             run_id,
             str(target_path),
-            transcript_out=transcript_out,
+            transcript_path=transcript_out,
         )
         print(
             "\n📝 Deterministic run report: "
             f"{exported.get('sidecar_report') or exported.get('report_artifact')}"
         )
+        for artifact_name, artifact_path in exported.items():
+            if artifact_name.startswith("sidecar_") and artifact_name != "sidecar_report":
+                print(f"📄 {artifact_name.removeprefix('sidecar_')}: {artifact_path}")
     except Exception as exc:
         print(f"[REPORT EXPORT WARNING] {exc}", file=sys.stderr)
 

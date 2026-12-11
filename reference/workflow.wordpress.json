@@ -13,7 +13,7 @@
     }
   },
   "nodes": [
-    {"id": "history", "type": "agent", "skill": "wordpress-history", "tools": ["get_git_log", "get_git_diff", "read_file", "write_file", "list_files", "get_summary"]},
+    {"id": "history", "type": "agent", "skill": "wordpress-history", "tools": ["collect_wordpress_plugin_history", "get_git_log", "get_git_diff", "read_file", "write_file", "list_files", "get_summary"]},
     {"id": "structural_index", "type": "agent", "tools": ["read_file", "write_file", "list_files", "run_sandbox"]},
     {"id": "wp_inventory", "type": "agent", "skill": "wordpress-inventory", "tools": ["read_file", "write_file", "list_files", "find_symbol", "get_function_boundary"]},
     {"id": "architect", "type": "agent", "skill": "wordpress-architect", "prefix_group": "audit_stem", "tools": ["read_file", "write_file", "list_files", "record_summary", "get_summary"]},

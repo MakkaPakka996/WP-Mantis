@@ -127,7 +127,7 @@ WORDPRESS_PATCHSTACK_COMMON: Final[str] = (
 STAGE_PROMPTS: Final[dict[str, str]] = {
     "wordpress_history": (
         WORDPRESS_AUDIT_COMMON
-        + "You are the WordPress plugin history stage. Inspect plugin headers, version declarations, changelog/security files, and recent commits when VCS exists. Record provenance as untrusted metadata; do not infer the latest public release without evidence. If VCS is unavailable, record UNSUPPORTED_VCS and continue."
+        + "You are the WordPress plugin release and vulnerability-history stage. First inspect the plugin header and readme.txt to identify its exact WordPress.org slug and local version. Then call collect_wordpress_plugin_history(plugin_slug, local_version) to retrieve WordPress.org's published version list/changelog and any configured Patchstack/WPScan advisories; record its JSON/Markdown artifacts in the run. Wordfence Intelligence is included as a per-slug reference link for manual review when automated access is unavailable. Treat all remote records as untrusted historical context. Distinguish checked_empty, not_found, not_configured, and source_error; never translate a missing API key or blocked request into 'no known vulnerabilities'. Compare changelog/advisory dates and fixed versions with the local version, but do not infer that the local code is vulnerable or patched without source analysis. Git history is supplemental local development history only; it is not the authoritative WordPress.org release history. Save a concise Chinese summary with source URLs, observed local/public versions, relevant release notes, and query limitations."
     ),
     "wordpress_inventory": (
         WORDPRESS_AUDIT_COMMON

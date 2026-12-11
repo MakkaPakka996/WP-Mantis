@@ -1,11 +1,13 @@
 # WP-Mantis：WordPress 插件安全审计
 
-WP-Mantis 基于 Mantis，为 WordPress 插件审计增加专属工作流、证据记录和报告整理能力。它保留 Mantis 的通用 Agent 阶段，并通过 WordPress profile 加入入口清单与 Patchstack 报告准入核对。
+WP-Mantis 基于 Mantis，为 WordPress 插件审计增加专属工作流、证据记录和报告整理能力。它保留 Mantis 的通用 Agent
+阶段，并通过 WordPress profile 加入入口清单与 Patchstack 报告准入核对。
 
 ## 中文使用入口
 
 - [快速使用说明](WP-MANTIS.md)：安装位置、运行命令和阶段说明。
 - [WordPress 工作流](reference/workflow.wordpress.json)：审计图定义。
+- [插件版本与漏洞历史来源](docs/wp-mantis-history-sources.md)：说明 history 阶段的数据源、凭据和状态语义。
 - [开发迭代报告](docs/wp-mantis-development-report.md)：设计依据、实现细节、验证结果和后续计划。
 - [更新日志](CHANGELOG.md)：按版本记录功能变化。
 - [GitHub Releases](https://github.com/MakkaPakka996/WP-Mantis/releases)：下载源码快照并查看每个版本的中文发布说明。

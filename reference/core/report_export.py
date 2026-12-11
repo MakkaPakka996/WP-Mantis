@@ -1,6 +1,16 @@
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Deterministic, human-readable exports for one Mantis run.
 
@@ -64,6 +74,27 @@ def _load_tool_traces(db_path: str, run_id: str) -> list[dict[str, Any]]:
     return sorted(traces, key=lambda item: int(item.get("sequence", 0) or 0))
 
 
+def _load_wordpress_histories(db_path: str, run_id: str) -> list[dict[str, Any]]:
+    histories: list[dict[str, Any]] = []
+    for row in read_artifacts_like(
+        db_path,
+        run_id,
+        "workspace/kb/wordpress/plugin-history/%.json",
+        artifact_type="wordpress_history",
+    ):
+        try:
+            payload = json.loads(row.get("content") or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict):
+            try:
+                metadata = json.loads(row.get("metadata_json") or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                metadata = {}
+            histories.append({"payload": payload, "resource": metadata.get("resource", "")})
+    return histories
+
+
 def _write_sidecar(path: Path, content: str) -> str:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,6 +141,7 @@ def export_run_artifacts(
     findings = read_findings(db_path, run_id=run_id)
     evidence = {int(row["finding_id"]): row for row in read_finding_evidence(db_path, run_id)}
     traces = _load_tool_traces(db_path, run_id)
+    wordpress_histories = _load_wordpress_histories(db_path, run_id)
     timeline = _timeline_rows(transcript_path)
 
     evidence_by_finding: dict[int, dict[str, Any]] = {}
@@ -247,6 +279,33 @@ def export_run_artifacts(
     else:
         report.append("没有动态工具追踪；本次不能证明发生了 HTTP、文件或数据库变化采集。")
 
+    report.extend(["", "## WordPress 插件版本与安全历史", ""])
+    if wordpress_histories:
+        for history in wordpress_histories:
+            payload = history["payload"]
+            slug = payload.get("plugin_slug") or "unknown"
+            wporg = payload.get("wordpress_org", {})
+            source_status = []
+            for name, label in (("wordfence", "Wordfence"), ("patchstack", "Patchstack"), ("wpscan", "WPScan")):
+                source = payload.get(name, {})
+                status = source.get("status", "unknown")
+                if status in ("checked", "checked_empty"):
+                    source_status.append(f"{label}={source.get('advisory_count', 0)} 条")
+                else:
+                    source_status.append(f"{label}={status}")
+            report.append(
+                f"- `{slug}`：本地版本 `{payload.get('local_version') or '未知'}`；"
+                f"WordPress.org `{wporg.get('status', 'unknown')}`，公开最新版本 "
+                f"`{wporg.get('latest_version') or '未知'}`；情报查询：{', '.join(source_status)}。"
+            )
+            report.append(
+                f"  详情保存在 `{payload.get('artifact_paths', {}).get('markdown', 'workspace/kb/wordpress/plugin-history/')}` "
+                f"（target `{history.get('resource') or 'run'}`）。"
+            )
+        report.append("外部公告仅作为历史线索；是否影响当前源码仍由源码路径和动态证据决定。")
+    else:
+        report.append("本次没有调用 WordPress 插件历史采集工具。")
+
     recovery = _recovery_lines(timeline)
     report.extend(["", "## 可恢复错误", ""])
     report.extend(recovery or ["本次 transcript 没有记录可恢复错误。"])
@@ -275,6 +334,24 @@ def export_run_artifacts(
         sidecars["report"] = _write_sidecar(transcript.with_name("review-packet.md"), report_text)
         sidecars["timeline"] = _write_sidecar(transcript.with_name("timeline.jsonl"), timeline_jsonl)
         sidecars["cleanup"] = _write_sidecar(transcript.with_name("environment-cleanup.md"), cleanup_text)
+        for index, history in enumerate(wordpress_histories, 1):
+            payload = history["payload"]
+            slug = str(payload.get("plugin_slug") or f"plugin-{index}")
+            safe_slug = "".join(char for char in slug if char.isalnum() or char == "-")[:80] or f"plugin-{index}"
+            artifact_paths = payload.get("artifact_paths", {})
+            resource = str(history.get("resource") or "")
+            markdown_path = artifact_paths.get("markdown", "")
+            markdown = _artifact_text(db_path, run_id, markdown_path, resource) if markdown_path else ""
+            if markdown:
+                sidecars[f"wordpress_history_{index}"] = _write_sidecar(
+                    transcript.with_name(f"plugin-history-{safe_slug}-{index}.md"), markdown
+                )
+            json_path = artifact_paths.get("json", "")
+            json_content = _artifact_text(db_path, run_id, json_path, resource) if json_path else ""
+            if json_content:
+                sidecars[f"wordpress_history_{index}_json"] = _write_sidecar(
+                    transcript.with_name(f"plugin-history-{safe_slug}-{index}.json"), json_content
+                )
     return {
         "report_artifact": "workspace/review_packet-latest.md",
         "timeline_artifact": "workspace/timeline.jsonl",
