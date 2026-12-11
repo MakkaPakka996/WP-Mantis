@@ -20,6 +20,11 @@ knowledge.db
 *.db-wal
 *.db-shm
 
+# Exclude generated local audit output and indexes
+reference/static/
+reference/knowledge.structural_index/
+/runs/
+
 # Local workflow configuration overlay
 workflow.local.json
 *.local.json

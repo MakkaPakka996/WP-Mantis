@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 from pathlib import Path
@@ -113,6 +114,7 @@ class RemoteTargetEnvironment(BaseEnvironment):
         healthcheck_cmd: Optional[str] = None,
         reset_cmd: Optional[str] = None,
         reset_argv: Optional[Sequence[str]] = None,
+        state_probe_cmd: Optional[str] = None,
         rebuild_cmd: Optional[str] = None,
         log_cmd: Optional[str] = None,
         log_file: Optional[str] = None,
@@ -241,6 +243,7 @@ class RemoteTargetEnvironment(BaseEnvironment):
             self.reset_argv: Optional[List[str]] = [str(x) for x in reset_argv]
         else:
             self.reset_argv = None
+        self.state_probe_cmd = str(state_probe_cmd).strip() if state_probe_cmd else None
         self.rebuild_cmd = str(rebuild_cmd).strip() if rebuild_cmd else None
         self.log_cmd = str(log_cmd).strip() if log_cmd else None
         if log_file is not None and str(log_file).strip():
@@ -525,6 +528,97 @@ class RemoteTargetEnvironment(BaseEnvironment):
 
     async def initialize(self) -> None:
         await self._ensure()
+
+    async def reset_for_finding(self, *, finding_id: int = 0) -> dict:
+        """Return the remote target to a per-finding baseline.
+
+        A configured reset_cmd/reset_argv is the authoritative project reset
+        (for example, restoring a Docker volume/database snapshot). Without
+        one, only Mantis-owned observation files are removed; plugin code and
+        application data are deliberately left untouched and the result is
+        marked partial instead of pretending to be a clean snapshot.
+        """
+        await self._ensure()
+        if self.reset_cmd or self.reset_argv:
+            await asyncio.to_thread(self._run_reset_sync, strict=True)
+            return {"mode": "full-reset-command", "finding_id": finding_id}
+
+        cleanup_cmd = (
+            "find . -xdev -type f \\("
+            "-name 'sentinel_[0-9]*' -o "
+            "-name 'mantis-obs-*.php' -o -name 'mantis-obs-*.json' -o "
+            "-path './workspace/repro_*' -o -path './workspace/.mantis_*'"
+            "\\) -print -delete 2>/dev/null; true"
+        )
+        argv = self._build_transport_argv(cleanup_cmd, with_stdin=False)
+        res = await asyncio.to_thread(
+            run_bounded_subprocess,
+            argv,
+            timeout=self.timeout,
+            max_stdout_bytes=65536,
+            max_stderr_bytes=65536,
+            mock_text=True,
+        )
+        return {
+            "mode": "mantis-artifacts-only",
+            "finding_id": finding_id,
+            "exit_code": res.returncode,
+            "removed": res.stdout.decode("utf-8", errors="replace")[:4000],
+            "warning": "No reset_cmd/reset_argv configured; application/database state was not reset.",
+        }
+
+    async def capture_state(self, label: str = "") -> dict:
+        """Capture filesystem plus optional database/HTTP telemetry.
+
+        Projects that need database rows or richer HTTP observations should
+        configure state_probe_cmd to emit JSON. The fallback remains useful:
+        it hashes a bounded file manifest and runs the configured healthcheck.
+        """
+        await self._ensure()
+        probe = self.state_probe_cmd or (
+            "find . -xdev -type f "
+            "! -path './wp-content/uploads/*' ! -path './wp-content/cache/*' "
+            "-printf '%p\\t%s\\t%T@\\n' 2>/dev/null | sort | sha256sum"
+        )
+        probe_res = await asyncio.to_thread(
+            run_bounded_subprocess,
+            self._build_transport_argv(probe, with_stdin=False),
+            timeout=self.timeout,
+            max_stdout_bytes=131072,
+            max_stderr_bytes=32768,
+            mock_text=True,
+        )
+        raw_probe = probe_res.stdout.decode("utf-8", errors="replace").strip()
+        state: dict
+        try:
+            parsed = json.loads(raw_probe) if raw_probe else {}
+            state = parsed if isinstance(parsed, dict) else {"probe": parsed}
+        except Exception:
+            state = {
+                "filesystem": {
+                    "manifest_sha256": raw_probe[:4000],
+                    "probe_exit_code": probe_res.returncode,
+                },
+                "database": {"status": "unknown", "reason": "state_probe_cmd did not emit JSON"},
+            }
+        if self.healthcheck_cmd:
+            health = await asyncio.to_thread(
+                run_bounded_subprocess,
+                self._build_transport_argv(self.healthcheck_cmd, with_stdin=False),
+                timeout=min(self.timeout, 15),
+                max_stdout_bytes=32768,
+                max_stderr_bytes=32768,
+                mock_text=True,
+            )
+            state["http"] = {
+                "healthcheck": self.healthcheck_cmd,
+                "exit_code": health.returncode,
+                "ok": not health.timed_out and health.returncode == 0,
+                "output": (health.stdout + health.stderr).decode("utf-8", errors="replace")[:4000],
+            }
+        state["label"] = label
+        state["sandbox"] = "remote"
+        return state
 
     async def read_file(self, path: Union[Path, str]) -> bytes:
         """Static-plane read with read-your-writes overlay for guest-mutated target paths (INV-4)."""

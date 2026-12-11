@@ -63,6 +63,10 @@ class RunContext:
     # stamp, which upgrades only the findings named here. Empty means no
     # evidence was attributed to any finding.
     finding_evidence: dict[str, dict] = field(default_factory=dict)
+    # Monotonic sequence for deterministic per-tool observations persisted under
+    # workspace/.structured/tool_trace/. Per-finding dynamic evidence is still
+    # kept separately in finding_evidence.
+    tool_trace_sequence: int = 0
     # Each stage's working-context budget, keyed by node id: {"tokens": the
     # last request's estimated size, "limit": the model's window, "restarts":
     # how often the stage was restarted with a fresh context}. Written by the

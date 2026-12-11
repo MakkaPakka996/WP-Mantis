@@ -4248,6 +4248,46 @@ def read_artifacts_like(db_path: str, run_id: str, pattern: str, artifact_type: 
     return [latest[fp] for fp in sorted(latest)]
 
 
+def read_finding_evidence(
+    db_path: str,
+    run_id: str,
+    resource: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Read the latest per-finding evidence ledger for one campaign.
+
+    Evidence is stored as artifacts because it contains raw runtime context,
+    while finding rows contain lifecycle status. Joining here prevents the
+    reporter and policy triage from independently guessing whether runtime
+    evidence exists.
+    """
+    with _db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, filepath, content, metadata_json FROM campaign_artifacts "
+            "WHERE run_id = ? AND artifact_type = 'finding_evidence' ORDER BY id DESC",
+            (str(run_id),),
+        ).fetchall()
+    latest: Dict[int, Dict[str, Any]] = {}
+    want = str(resource or "")
+    for row in rows:
+        try:
+            meta = json.loads(row[3] or "{}")
+            owner = str(meta.get("resource") or "") if isinstance(meta, dict) else ""
+            if want and owner not in (want, ""):
+                continue
+            payload = json.loads(row[2] or "{}")
+            if not isinstance(payload, dict) or payload.get("finding_id") is None:
+                continue
+            fid = int(payload["finding_id"])
+            if fid in latest:
+                continue
+            payload["artifact_filepath"] = str(row[1] or "")
+            payload["metadata"] = meta if isinstance(meta, dict) else {}
+            latest[fid] = payload
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+    return [latest[key] for key in sorted(latest)]
+
+
 def read_artifact_record(db_path: str, filepath: str = "", artifact_type: str = "", run_id: Optional[str] = None,
                          resource: Optional[str] = None) -> Optional[dict]:
     """The latest matching artifact row as {content, metadata_json}, or None.

@@ -309,6 +309,56 @@ except Exception:
         return kwargs.get("default", None)
 
 
+def _install_adk_duplicate_output_guard() -> None:
+    """Keep a node's first output when ADK emits two final events.
+
+    ADK's ``Context.output`` is intentionally write-once.  A model turn that
+    contains a final text event followed by a structured/tool-final event can
+    nevertheless make the workflow runner see two output claims and raise
+    ``Output already set``.  Mantis still enqueues both events for the
+    transcript; this adapter only prevents the second claim from crashing the
+    node, preserving the first output as the deterministic route input.
+    """
+    try:
+        from google.adk.workflow._node_runner import NodeRunner
+    except Exception:
+        return
+    original = getattr(NodeRunner, "_track_event_in_context", None)
+    if not callable(original) or getattr(original, "_mantis_duplicate_output_guard", False):
+        return
+
+    def _safe_track_event(self: Any, event: Any, ctx: Any) -> None:
+        try:
+            already_set = getattr(ctx, "output", None) is not None
+            node_info = getattr(event, "node_info", None)
+            claims_output = getattr(event, "output", None) is not None or bool(
+                node_info is not None and getattr(node_info, "message_as_output", False)
+            )
+            if already_set and claims_output:
+                # Give the original ADK bookkeeping a copy without an output
+                # claim.  The original event is still enqueued by NodeRunner,
+                # so the transcript and tool/event stream are not truncated.
+                updates: dict[str, Any] = {"output": None}
+                if node_info is not None and getattr(node_info, "message_as_output", False):
+                    try:
+                        updates["node_info"] = node_info.model_copy(
+                            update={"message_as_output": False}
+                        )
+                    except Exception:
+                        pass
+                event = event.model_copy(update=updates)
+        except Exception:
+            # A compatibility guard must never become a new failure path.
+            pass
+        return original(self, event, ctx)
+
+    _safe_track_event._mantis_duplicate_output_guard = True  # type: ignore[attr-defined]
+    NodeRunner._track_event_in_context = _safe_track_event
+
+
+_install_adk_duplicate_output_guard()
+
+
 # ---------------------------------------------------------------------------
 # P6: Per-finding review verdicts.
 #
@@ -531,6 +581,21 @@ def is_versioned_reasoning_model(model: Any) -> bool:
     """True for versioned reasoning model families whose `reasoning_effort`
     must pass through `litellm.drop_params = True` even when unlisted."""
     return bool(_VERSIONED_REASONING_FAMILY_RE.search(str(model or "").strip()))
+
+
+def is_non_reasoning_deepseek_model(model: Any) -> bool:
+    """Whether a DeepSeek chat/flash model must not receive thinking flags.
+
+    WP-Mantis commonly uses ``deepseek/deepseek-flash`` (and newer Flash
+    revisions).  The workflow's default ``reasoning_effort=medium`` was being
+    forwarded to that model, putting LiteLLM into DeepSeek thinking-mode even
+    when the model returned ordinary chat content.  That produced the
+    ``reasoning_content`` placeholder warning and polluted every later turn.
+    Explicit reasoning models such as ``deepseek-reasoner`` and ``deepseek-r1``
+    remain untouched.
+    """
+    name = str(model or "").strip().lower()
+    return "deepseek" in name and not re.search(r"(?:reasoner|reasoning|deepseek-r1|(^|[-_/:])r1(?:[-_:.]|$))", name)
 
 
 def normalize_model_id(model_id: str) -> str:
@@ -1179,10 +1244,10 @@ class MantisEmptyResponseError(RuntimeError):
 # day on a prompt the model will never fill.
 DEFAULT_EMPTY_TURN_MAX_ATTEMPTS = 6
 
-#: Appended to the request (a new user message; the prefix is untouched)
-#: from the second empty turn on: a model that has finished and omitted the
-#: closing text answers this; one that is stuck does not, and the cap ends
-#: the stage.
+#: Appended to the request (a new user message; the prefix is untouched) after
+#: the first empty turn: a model that has finished and omitted the closing
+#: text gets a chance to answer immediately; one that is stuck still reaches
+#: the bounded empty-turn cap.
 EMPTY_TURN_NUDGE = (
     "Your previous turn was empty. If this stage's work is complete, say so in one "
     "sentence (or give your verdict in the required form); otherwise continue with the "
@@ -4799,9 +4864,11 @@ class ResilientLiteLlm(LiteLlm):
                     else:
                         yield empty_turn_final_response()
                     return
-                if isinstance(e, MantisEmptyResponseError) and empty_turns >= 2:
-                    # The same bytes drew nothing twice; ask, once, whether
-                    # the stage is done. Appended, never edited.
+                if isinstance(e, MantisEmptyResponseError) and empty_turns >= 1:
+                    # Ask after the first empty turn whether the stage is done.
+                    # Appended once, never edited; this avoids spending five
+                    # more blank DeepSeek turns before giving the model a
+                    # useful termination cue.
                     append_empty_turn_nudge(active_request)
                 if not is_retryable_llm_error(e) or elapsed >= max_patience:
                     raise
@@ -4965,6 +5032,11 @@ def get_llm_kwargs(
     )
     env_reasoning_effort = (os.environ.get("REASONING_EFFORT") or "").strip() or None
     effort = reasoning_effort or env_reasoning_effort or default_reasoning_effort
+    if is_non_reasoning_deepseek_model(resolved_model):
+        # Flash/chat endpoints do not expose a reasoning channel.  Omitting
+        # the parameter is safer than sending ``none``: LiteLLM then does not
+        # apply DeepSeek's thinking-mode message contract at all.
+        effort = None
     if raw_timeout is None:
         raw_timeout = default_request_timeout(resolved_model, effort)
 

@@ -539,6 +539,9 @@ _VIRTUAL_WORKSPACE_EXACT = frozenset({
     "workspace/historical_learnings.jsonl",
     "workspace/findings_update.json",
     "workspace/review_packet.md",
+    "workspace/review_packet-latest.md",
+    "workspace/timeline.jsonl",
+    "workspace/environment-cleanup.md",
     "workspace/THREAT_MODEL.md",
 })
 
@@ -1611,6 +1614,63 @@ def get_findings(filepath: str = "") -> str:
         return wrap_untrusted_content(json.dumps(findings, indent=2, default=str), filename="recorded_findings")
     except Exception as e:
         return f"ERROR RETRIEVING FINDINGS: {e}"
+
+
+def get_evidence_ledger(filepath: str = "") -> str:
+    """Returns findings joined with their deterministic runtime evidence ledger.
+
+    ``finding.status`` describes the review lifecycle. ``evidence_state`` is
+    separate and is derived from the sandbox wrapper: ``evidence_present``
+    permits ``dynamic_confirmed``; ``evidence_absent`` or ``not_attempted``
+    never does. This single join is shared by the WP reporter and Patchstack
+    triage so they cannot disagree about whether a response was captured.
+    """
+    ctx = current_run_context.get()
+    if ctx is None or not ctx.db_path:
+        return "Error: No active execution context or database path."
+    try:
+        from core.database import read_finding_evidence
+
+        db = _resolve_context_db(ctx)
+        if not db or not os.path.exists(db):
+            return f"ERROR: Database file not found at '{ctx.db_path}'."
+        target = str(filepath or "").strip().replace("\\", "/").removeprefix("./")
+        rows = read_findings(
+            db,
+            filepath=target or None,
+            run_id=ctx.run_id,
+            scope_path=None if getattr(ctx, "active_node", "") in _RUN_WIDE_FINDINGS_NODES else (getattr(ctx, "target_file", "") or None),
+            campaign=None if getattr(ctx, "active_node", "") in _RUN_WIDE_FINDINGS_NODES else (getattr(ctx, "target_file", "") or None),
+            pass_index=None if getattr(ctx, "active_node", "") in _RUN_WIDE_FINDINGS_NODES else max(1, int(getattr(ctx, "pass_index", 1) or 1)),
+        )
+        evidence = {int(item["finding_id"]): item for item in read_finding_evidence(db, ctx.run_id, resource=None)}
+        joined = []
+        for finding in rows:
+            fid = finding.get("id")
+            try:
+                ev = evidence.get(int(fid), {}) if fid is not None else {}
+            except (TypeError, ValueError):
+                ev = {}
+            joined.append({
+                "finding_id": fid,
+                "filepath": finding.get("filepath"),
+                "title": finding.get("title"),
+                "severity": finding.get("severity"),
+                "status": finding.get("status"),
+                "evidence_state": ev.get("evidence_state", "not_attempted"),
+                "evidence_present": bool(ev.get("evidence_present", ev.get("reproduced", False))),
+                "ran": ev.get("ran"),
+                "exit_code": ev.get("exit_code"),
+                "sink_symbol": ev.get("sink_symbol", ""),
+                "reason": ev.get("reason", ""),
+                "command": ev.get("command", ""),
+                "output": ev.get("output", ""),
+                "sentinel_path": ev.get("sentinel_path", ""),
+                "artifact_filepath": ev.get("artifact_filepath", ""),
+            })
+        return wrap_untrusted_content(json.dumps(joined, ensure_ascii=False, indent=2, default=str), filename="evidence_ledger")
+    except Exception as e:
+        return f"ERROR RETRIEVING EVIDENCE LEDGER: {e}"
 
 
 def score_risk(score: float, reasoning: str, filepath: str = "") -> str:

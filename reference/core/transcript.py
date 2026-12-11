@@ -30,6 +30,7 @@ enough that a proposer can tell what a stage actually read.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -113,8 +114,11 @@ class TranscriptWriter:
             return
         try:
             for row in rows:
-                self._fh.write(json.dumps(row, sort_keys=True, default=str) + "\n")
+                item = dict(row)
                 self.rows += 1
+                item.setdefault("sequence", self.rows)
+                item.setdefault("recorded_at", datetime.now(timezone.utc).isoformat())
+                self._fh.write(json.dumps(item, sort_keys=True, default=str) + "\n")
             self._fh.flush()
         except OSError:
             pass

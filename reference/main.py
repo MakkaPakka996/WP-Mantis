@@ -942,6 +942,26 @@ async def _drive_campaign(
         except Exception:
             camp_tag = os.path.basename(filepath.rstrip("/")) or filepath
     line_buf: list[str] = []
+    stage_input = ""
+    stage_output = ""
+    stage_tool_calls = 0
+    stage_errors: list[str] = []
+    stage_recovered = False
+
+    def _write_stage_row(kind: str, node: str, *, recovered: bool = False) -> None:
+        if transcript is None or not node:
+            return
+        payload = {
+            "type": kind,
+            "node": node,
+            "input": stage_input[:4000],
+            "output": stage_output[:8000],
+            "tool_calls": stage_tool_calls,
+            "errors": list(stage_errors),
+            "recovered": bool(recovered),
+            "campaign": camp_tag if is_parallel else "",
+        }
+        transcript.write([payload])
 
     def _flush_parallel_lines(*, force: bool = False) -> None:
         if not is_parallel or not line_buf:
@@ -984,19 +1004,22 @@ async def _drive_campaign(
         ):
             node_path = getattr(getattr(event, "node_info", None), "path", None)
             route = getattr(getattr(event, "actions", None), "route", None)
-            if transcript is not None:
-                transcript.write(event_transcript_rows(
-                    event,
-                    node=(node_path.split("/")[-1].split("@")[0] if node_path else (current_active_node or "")),
-                    campaign=camp_tag if is_parallel else "",
-                ))
+            event_node_name = node_path.split("/")[-1].split("@")[0] if node_path else (current_active_node or "")
 
             if node_path:
                 node_name = node_path.split("/")[-1].split("@")[0]
                 if node_name != current_active_node:
                     _flush_parallel_lines(force=True)
+                    if current_active_node:
+                        _write_stage_row("stage_exit", current_active_node, recovered=stage_recovered)
                     current_active_node = node_name
                     streamed_partial_text = False
+                    stage_input = f"previous_node={node_path.rsplit('/', 1)[0] if '/' in node_path else ''}; route={route or ''}"
+                    stage_output = ""
+                    stage_tool_calls = 0
+                    stage_errors = []
+                    stage_recovered = False
+                    _write_stage_row("stage_enter", node_name)
                     ctx = current_run_context.get()
                     if ctx:
                         ctx.active_node = node_name
@@ -1023,6 +1046,21 @@ async def _drive_campaign(
                         apply_completion_stamp(ctx, new_status, node_name)
                     else:
                         update_status(db_path, filepath, run_id, new_status, campaign=filepath)
+
+            if transcript is not None:
+                transcript.write(event_transcript_rows(
+                    event,
+                    node=event_node_name,
+                    campaign=camp_tag if is_parallel else "",
+                ))
+
+            if event_node_name == current_active_node:
+                event_parts = getattr(getattr(event, "content", None), "parts", None) or []
+                for event_part in event_parts:
+                    if getattr(event_part, "text", None) and not getattr(event_part, "thought", False):
+                        stage_output = str(event_part.text)
+                    if getattr(event_part, "function_call", None) is not None and not getattr(event, "partial", False):
+                        stage_tool_calls += 1
 
             banner = (node_path, route)
             if (node_path or route) and banner != last_banner:
@@ -1058,6 +1096,7 @@ async def _drive_campaign(
             if err_code:
                 _flush_parallel_lines(force=True)
                 err_msg = getattr(event, "error_message", None) or f"ADK Event error: {err_code}"
+                stage_errors.append(str(err_code))
                 # Decided from the error CODE, which names an exception class
                 # or a provider status, never from the message: ADK copies
                 # model-authored text (a malformed call's finish message) into
@@ -1107,6 +1146,8 @@ async def _drive_campaign(
                         )
                     ):
                         pending_node_errors.pop(node_key, None)
+                        if node_key == current_active_node:
+                            stage_recovered = True
 
                 if hasattr(event, 'content') and event.content:
                     is_partial = getattr(event, "partial", False)
@@ -1150,6 +1191,7 @@ async def _drive_campaign(
                                         "] Deferred per-campaign report ",
                                         "] Zero active findings in scope; recorded clean report summary without LLM call.",
                                         "Skipped stage in static-only sandbox mode.",
+                                        "Skipped stage because sandbox type is static-only.",
                                         "Skipped dynamic reproduction in static-only sandbox mode.",
                                     )
                                 )
@@ -1269,6 +1311,8 @@ async def _drive_campaign(
             raise MantisAuthError(format_auth_error_message(e)) from None
         raise
     finally:
+        if current_active_node:
+            _write_stage_row("stage_exit", current_active_node, recovered=stage_recovered)
         # Session trajectories are retained in session_service database for auditability and rehydration
         _flush_parallel_lines(force=True)
         try:
@@ -6600,6 +6644,22 @@ async def pipeline(
                 )
         except Exception as exc:
             print(f"[CONSOLIDATION WARNING] {exc}", file=sys.stderr)
+
+    try:
+        from core.report_export import export_run_artifacts
+
+        exported = export_run_artifacts(
+            db_path,
+            run_id,
+            str(target_path),
+            transcript_out=transcript_out,
+        )
+        print(
+            "\n📝 Deterministic run report: "
+            f"{exported.get('sidecar_report') or exported.get('report_artifact')}"
+        )
+    except Exception as exc:
+        print(f"[REPORT EXPORT WARNING] {exc}", file=sys.stderr)
 
     findings = read_findings(db_path, run_id=run_id)
     scores = read_risk_scores(db_path, run_id=run_id)

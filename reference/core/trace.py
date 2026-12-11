@@ -1,0 +1,79 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+
+"""Small, deterministic run trace helpers.
+
+The LLM transcript explains what an agent said. This module records what the
+harness observed around a tool call: the tool, its arguments, the sandbox
+state before/after execution, and the returned evidence summary. Target data
+is clipped and stored as an artifact so the trace cannot make a run fail.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, Optional
+
+
+MAX_TRACE_TEXT = 12_000
+
+
+def _clip(value: Any, limit: int = MAX_TRACE_TEXT) -> str:
+    text = str(value if value is not None else "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"... [clipped {len(text) - limit} chars]"
+
+
+def record_tool_trace(
+    ctx: Any,
+    *,
+    node: str,
+    tool: str,
+    args: Optional[dict[str, Any]] = None,
+    before: Any = None,
+    after: Any = None,
+    response: Any = None,
+    finding_id: Optional[int] = None,
+) -> None:
+    """Persist one deterministic tool observation, best effort only."""
+    if ctx is None or not getattr(ctx, "db_path", None) or not getattr(ctx, "run_id", None):
+        return
+    try:
+        seq = int(getattr(ctx, "tool_trace_sequence", 0) or 0) + 1
+        ctx.tool_trace_sequence = seq
+        payload: dict[str, Any] = {
+            "sequence": seq,
+            "timestamp": time.time(),
+            "node": str(node or getattr(ctx, "active_node", "") or "unknown"),
+            "tool": str(tool or "unknown"),
+            "args": args or {},
+            "before": before,
+            "after": after,
+            "finding_id": finding_id,
+            "response": _clip(response),
+        }
+        from core.database import record_artifact
+
+        resource = str(getattr(ctx, "artifact_resource", "") or getattr(ctx, "target_file", "") or "")
+        record_artifact(
+            ctx.db_path,
+            ctx.run_id,
+            "tool_trace",
+            f"workspace/.structured/tool_trace/{seq:06d}.json",
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str),
+            metadata={
+                "resource": resource,
+                "snapshot_id": str(getattr(ctx, "snapshot_id", "") or ""),
+                "node": payload["node"],
+                "tool": payload["tool"],
+                "finding_id": finding_id,
+            },
+        )
+    except Exception:
+        # Tracing is observability. It must never turn a valid audit result into
+        # a failed run when SQLite or a remote telemetry probe is unavailable.
+        return

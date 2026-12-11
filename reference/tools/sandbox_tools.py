@@ -477,6 +477,10 @@ def _record_finding_evidence(
     reason: str,
     sink_symbol: str = "",
     ran: Optional[bool] = None,
+    command: str = "",
+    exit_code: Optional[int] = None,
+    output: str = "",
+    sentinel_path: str = "",
 ) -> None:
     """Attributes one evidence verdict to one finding on ctx.finding_evidence.
 
@@ -505,6 +509,9 @@ def _record_finding_evidence(
             return
         entry = entries.setdefault(key, {"reproduced": False, "reattacked": False,
                                          "reattack_present": False, "sink_symbol": "", "reason": ""})
+        evidence_state = "evidence_present" if evidence_present else (
+            "not_attempted" if ran is False else "evidence_absent"
+        )
         if getattr(ctx, "active_node", "") == "patcher":
             if evidence_present:
                 entry["reattacked"] = True
@@ -533,14 +540,10 @@ def _record_finding_evidence(
         if sink_symbol:
             entry["sink_symbol"] = str(sink_symbol)
         entry["reason"] = str(reason or "")
+        entry["evidence_state"] = evidence_state
         if ran is not None:
             entry["ran"] = bool(ran)
-        if (
-            getattr(ctx, "active_node", "") != "patcher"
-            and entry.get("reproduced")
-            and getattr(ctx, "db_path", "")
-            and getattr(ctx, "run_id", "")
-        ):
+        if getattr(ctx, "db_path", "") and getattr(ctx, "run_id", ""):
             from core.database import record_artifact
 
             fid_int = int(finding_id)
@@ -553,12 +556,23 @@ def _record_finding_evidence(
                 json.dumps(
                     {
                         "finding_id": fid_int,
-                        "reproduced": True,
+                        "reproduced": bool(entry.get("reproduced")),
+                        "evidence_state": evidence_state,
+                        "ran": ran,
+                        "exit_code": exit_code,
+                        "command": str(command or "")[:4000],
+                        "output": SecretScrubber.scrub(str(output or ""))[:12000],
+                        "sentinel_path": str(sentinel_path or ""),
                         "sink_symbol": entry.get("sink_symbol", ""),
                         "reason": entry.get("reason", ""),
                     }
                 ),
-                metadata={"resource": res_key, "finding_id": fid_int},
+                metadata={
+                    "resource": res_key,
+                    "finding_id": fid_int,
+                    "evidence_state": evidence_state,
+                    "snapshot_id": str(getattr(ctx, "snapshot_id", "") or ""),
+                },
             )
     except Exception:
         pass  # bookkeeping; never fails a run (and never sets anything on error)
@@ -710,6 +724,38 @@ def _guest_file_reader(sandbox: Any):
     return sandbox.read_file
 
 
+async def _capture_environment_state(ctx: Any, label: str) -> Any:
+    """Capture optional remote filesystem/database/HTTP telemetry."""
+    if not _has_dynamic_sandbox(ctx):
+        return {"label": label, "sandbox": "static-only", "database": "unknown", "http": "unknown"}
+    capture = getattr(ctx.sandbox, "capture_state", None)
+    if not callable(capture):
+        return {"label": label, "sandbox": type(ctx.sandbox).__name__, "telemetry": "not-configured"}
+    try:
+        return await capture(label)
+    except Exception as exc:
+        return {"label": label, "telemetry": "error", "error": SecretScrubber.scrub(str(exc))}
+
+
+async def _reset_environment_for_finding(ctx: Any, finding_id: Optional[int]) -> Any:
+    """Reset only reproduction runs; never erase a patch before a re-attack."""
+    if not _has_dynamic_sandbox(ctx) or finding_id is None:
+        return None
+    if str(getattr(ctx, "active_node", "") or "") == "patcher":
+        return {"mode": "preserved-patched-target", "finding_id": finding_id}
+    reset = getattr(ctx.sandbox, "reset_for_finding", None)
+    if not callable(reset):
+        return {"mode": "not-supported", "finding_id": finding_id}
+    try:
+        return await reset(finding_id=int(finding_id))
+    except Exception as exc:
+        return {
+            "mode": "reset-failed",
+            "finding_id": finding_id,
+            "error": SecretScrubber.scrub(str(exc)),
+        }
+
+
 def _note_bare_sandbox_evidence(ctx: Any, output: str, exit_code: int) -> None:
     """Records bare ``run_sandbox`` crash output without polluting reproducer completion stamps.
 
@@ -842,7 +888,23 @@ async def _run_sandbox_internal(command: str, *, note_evidence: bool = True) -> 
 
 async def run_sandbox(command: str) -> str:
     """Executes a command securely inside the configured sandbox. Use this to compile or run the reproduction script."""
+    ctx = current_run_context.get()
+    before = await _capture_environment_state(ctx, "before")
     out, _timed_out = await _run_sandbox_internal(command)
+    after = await _capture_environment_state(ctx, "after")
+    try:
+        from core.trace import record_tool_trace
+        record_tool_trace(
+            ctx,
+            node=getattr(ctx, "active_node", "") if ctx else "",
+            tool="run_sandbox",
+            args={"command": str(command)[:4000]},
+            before=before,
+            after=after,
+            response=out,
+        )
+    except Exception:
+        pass
     return out
 
 
@@ -875,6 +937,8 @@ async def run_sandbox_with_evidence(
 
     nonce = secrets.token_hex(16)
     ctx_pre = current_run_context.get()
+    reset_info = await _reset_environment_for_finding(ctx_pre, finding_id)
+    before_state = await _capture_environment_state(ctx_pre, "before")
     if sentinel_path:
         # A sentinel left by an earlier attempt must not satisfy this one. But
         # sentinel_path is model-controlled: blanking whatever file it names
@@ -1036,7 +1100,31 @@ async def run_sandbox_with_evidence(
         reason,
         sink_symbol=sink_symbol,
         ran=ran_flag,
+        command=command,
+        exit_code=exit_code,
+        output=output,
+        sentinel_path=str(sentinel_path or ""),
     )
+    after_state = await _capture_environment_state(ctx_now, "after")
+    try:
+        from core.trace import record_tool_trace
+        record_tool_trace(
+            ctx_now,
+            node=getattr(ctx_now, "active_node", "") if ctx_now else "",
+            tool="run_sandbox_with_evidence",
+            args={"command": str(command)[:4000], "finding_id": finding_id, "sentinel_path": sentinel_path},
+            before={"reset": reset_info, "state": before_state},
+            after=after_state,
+            response={
+                "exit_code": exit_code,
+                "evidence_present": evidence_present,
+                "evidence_state": "evidence_present" if evidence_present else ("not_attempted" if not ran_flag else "evidence_absent"),
+                "evidence_reason": reason,
+            },
+            finding_id=finding_id,
+        )
+    except Exception:
+        pass
     scaffold: List[str] = []
     if evidence_present and finding_id is not None:
         scaffold = await _keep_poc_scaffold(current_run_context.get(), int(finding_id))

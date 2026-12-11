@@ -3707,8 +3707,13 @@ def _make_static_skip_before_agent_callback(
     stamp_status: str = "",
     emit_repro_verdict: bool = False,
 ):
-    """Short-circuits `history` (whenever `ctx.sandbox is not None`) or `reproducer`
-    (when `RunContext.sandbox` is an explicit static-only environment), preserving completion stamps."""
+    """Short-circuit stages only when the active sandbox is truly static-only.
+
+    A remote sandbox is still a dynamic sandbox even though it is represented
+    by a Python environment wrapper. Checking only ``ctx.sandbox is not None``
+    made the history stage disappear from remote runs and made the console lie
+    about why it was skipped.
+    """
     norm_stamp = str(stamp_status or "").strip().lower()
 
     def _before_agent(callback_context: Any = None):
@@ -3718,10 +3723,13 @@ def _make_static_skip_before_agent_callback(
             ctx = current_run_context.get()
             if ctx is None or ctx.sandbox is None:
                 return None
-            if node_id != "history" and type(ctx.sandbox).__name__ not in (
-                "StaticOnlyEnvironment",
-                "StaticOnlySandbox",
-            ):
+            sandbox_type = type(ctx.sandbox).__name__
+            backend = str(getattr(ctx.sandbox, "backend_name", "") or "").strip().lower()
+            static_only = sandbox_type in ("StaticOnlyEnvironment", "StaticOnlySandbox") or backend in (
+                "static-only",
+                "static",
+            )
+            if not static_only:
                 return None
             ctx.active_node = node_id
             if norm_stamp:
@@ -3753,7 +3761,7 @@ def _make_static_skip_before_agent_callback(
                 return types.Content(role="model", parts=[types.Part.from_text(text=verdict_text)])
             return types.Content(
                 role="model",
-                parts=[types.Part.from_text(text=f"[{node_id}] Skipped stage in static-only sandbox mode.")],
+                parts=[types.Part.from_text(text=f"[{node_id}] Skipped stage because sandbox type is static-only.")],
             )
         except Exception:
             return None

@@ -1,4 +1,16 @@
-# Mantis: Portable Toolkit for Building Secure Software
+# WP-Mantis: WordPress Plugin Security Auditing
+
+WP-Mantis is a WordPress plugin audit profile built on the generic Mantis
+workflow. Start with
+[`WP-MANTIS.md`](WP-MANTIS.md), use [`reference/workflow.wordpress.json`](reference/workflow.wordpress.json)
+for WordPress audits, and read [`docs/wp-mantis-development-report.md`](docs/wp-mantis-development-report.md)
+for the design and iteration log.
+
+The generic Mantis documentation and components remain part of the upstream
+baseline; WP-Mantis adds a WordPress-specific workflow and evidence/reporting
+support.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for user-facing changes by release.
 
 > [!CAUTION] **USE AT YOUR OWN RISK. BE EXTREMELY CAREFUL.** This suite is
 > designed to generate and execute autonomously generated code that may be
