@@ -1,16 +1,16 @@
-# WP-Mantis: WordPress Plugin Security Auditing
+# WP-Mantis：WordPress 插件安全审计
 
-WP-Mantis is a WordPress plugin audit profile built on the generic Mantis
-workflow. Start with
-[`WP-MANTIS.md`](WP-MANTIS.md), use [`reference/workflow.wordpress.json`](reference/workflow.wordpress.json)
-for WordPress audits, and read [`docs/wp-mantis-development-report.md`](docs/wp-mantis-development-report.md)
-for the design and iteration log.
+WP-Mantis 基于 Mantis，为 WordPress 插件审计增加专属工作流、证据记录和报告整理能力。它保留 Mantis 的通用 Agent 阶段，并通过 WordPress profile 加入入口清单与 Patchstack 报告准入核对。
 
-The generic Mantis documentation and components remain part of the upstream
-baseline; WP-Mantis adds a WordPress-specific workflow and evidence/reporting
-support.
+## 中文使用入口
 
-See [`CHANGELOG.md`](CHANGELOG.md) for user-facing changes by release.
+- [快速使用说明](WP-MANTIS.md)：安装位置、运行命令和阶段说明。
+- [WordPress 工作流](reference/workflow.wordpress.json)：审计图定义。
+- [开发迭代报告](docs/wp-mantis-development-report.md)：设计依据、实现细节、验证结果和后续计划。
+- [更新日志](CHANGELOG.md)：按版本记录功能变化。
+- [GitHub Releases](https://github.com/MakkaPakka996/WP-Mantis/releases)：下载源码快照并查看每个版本的中文发布说明。
+
+WP-Mantis 专属说明使用中文；继承自 Google Mantis 的通用文档仍保留上游英文原文，避免把上游内容翻译后误当成项目原始说明。
 
 > [!CAUTION] **USE AT YOUR OWN RISK. BE EXTREMELY CAREFUL.** This suite is
 > designed to generate and execute autonomously generated code that may be

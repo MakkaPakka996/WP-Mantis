@@ -2,6 +2,8 @@
 
 开发迭代记录见 [docs/wp-mantis-development-report.md](docs/wp-mantis-development-report.md)。
 
+版本说明见 [CHANGELOG.md](CHANGELOG.md)，正式版本和中文发布说明见 [GitHub Releases](https://github.com/MakkaPakka996/WP-Mantis/releases)。
+
 WP-Mantis 是 Mantis 的 WordPress 插件审计配置版。它保留 Mantis 的原始阶段、证据状态和数据库记录方式，只在桌面副本中增加 WordPress 专属的攻击面、权限模型、复现约束和 Patchstack 报告准入检查。
 
 ## 当前实现
