@@ -248,3 +248,21 @@ profile 默认 `static-only`，因此不会假定用户的 Docker 名称、账�
 - 没有保存 API Key，密钥仍由当前 shell 的环境变量提供。
 
 **验证**：配置的 WordPress 测试容器通过 healthcheck；下一次运行应使用 WP-Mantis profile 的 remote 配置。
+
+### 2026-12-11 / Iteration 4：中文项目说明与首个 GitHub Release
+
+**问题**：此前虽然把 `CHANGELOG.md` 推送到了 GitHub，但它仍是英文的 `[Unreleased]` 草稿；没有创建 Git tag 或 GitHub Release，因此 Releases 页面为空。仓库首页也没有清楚地把中文使用说明放在入口位置。
+
+**改动**：
+
+- 将 `CHANGELOG.md` 改为中文，并把已完成的功能整理为 `0.1.0` 首个公开预览版，列出新增能力、行为变化、修复和已知限制；
+- 更新根目录 `README.md`，增加中文使用入口，链接到快速指南、WordPress workflow、开发报告、更新日志和 Releases；
+- 在 `WP-MANTIS.md` 增加更新日志与 Releases 的入口；
+- 创建 GitHub Release `v0.1.0`，发布中文版本说明，并推送对应 tag；
+- 将这次文档与发布流程记录到本报告。
+
+**发布地址**：https://github.com/MakkaPakka996/WP-Mantis/releases/tag/v0.1.0
+
+**验证**：`git diff --check` 通过；确认 GitHub 上出现 `v0.1.0` Release。此次只修改说明和发布元数据，没有改动程序逻辑，也没有运行软件测试。
+
+**后续约定**：每次升级都同时更新本报告和中文 `CHANGELOG.md`；面向使用者的版本完成后创建 Git tag 与 GitHub Release。尚未正式发布的变更放在 `[Unreleased]`，不把 changelog 文件本身误当成 Release。
