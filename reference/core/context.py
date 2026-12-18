@@ -63,6 +63,21 @@ class RunContext:
     # stamp, which upgrades only the findings named here. Empty means no
     # evidence was attributed to any finding.
     finding_evidence: dict[str, dict] = field(default_factory=dict)
+    # Dynamic verification is a transaction: reset -> PoC -> evidence read ->
+    # state probe -> ledger write.  Model tool calls may be scheduled in
+    # parallel, but this lock makes those transactions share one clean guest
+    # baseline instead of resetting one another mid-command.
+    sandbox_evidence_lock: object = field(default=None, repr=False)
+    sandbox_lock_wait_count: int = 0
+    sandbox_lock_wait_ms: float = 0.0
+    sandbox_lock_info: dict = field(default_factory=dict, repr=False)
+    # Explicit completion gaps for model/tool stages. A node with an empty
+    # model turn or an unrecovered malformed tool call must be visible as
+    # incomplete in the transcript even when the graph continues.
+    stage_incomplete_reasons: dict[str, list[str]] = field(default_factory=dict)
+    # Stage exits with an unresolved completion gap, retained after the
+    # per-visit reasons above are consumed. Independent of transcript output.
+    incomplete_stages: list[str] = field(default_factory=list)
     # Monotonic sequence for deterministic per-tool observations persisted under
     # workspace/.structured/tool_trace/. Per-finding dynamic evidence is still
     # kept separately in finding_evidence.
@@ -111,6 +126,13 @@ class RunContext:
     # Finding IDs explicitly promoted by the most recent per-finding classifier
     # stage in this campaign/pass (None = no classifier has narrowed the cohort yet).
     promoted_finding_ids: Optional[set[int]] = None
+    wordpress_audit_profile: bool = False
+    # Set only by the separate `--verify-manifest` execution. The candidate id
+    # scopes all finding/evidence tools to one cloned static finding; the
+    # finalizer flag selects the Patchstack/report branch after every candidate.
+    verification_finding_id: Optional[int] = None
+    verification_source_finding_id: Optional[int] = None
+    verification_finalizer: bool = False
     # Count of synthesized Fallback: verdict turns observed in this campaign.
     verdict_fallbacks: int = 0
     reviewer_verdict_fallbacks: int = 0

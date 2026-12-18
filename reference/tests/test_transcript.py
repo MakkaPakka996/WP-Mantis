@@ -95,6 +95,15 @@ class EventRowsTest(unittest.TestCase):
         rows = event_transcript_rows(_event(_resp("x", "plain string")))
         self.assertEqual(rows[0]["response"], "plain string")
 
+    def test_tool_error_responses_are_flagged_without_changing_row_type(self):
+        rows = event_transcript_rows(_event(_resp("record_finding", "ERROR: invalid field")))
+        self.assertEqual(rows[0]["type"], "tool_response")
+        self.assertTrue(rows[0]["is_error"])
+        ordinary = event_transcript_rows(_event(_resp("read_file", "ERROR: this is source text")))
+        # The event format cannot distinguish source text from a tool error by
+        # content alone, so tools retain their normal response type for readers.
+        self.assertEqual(ordinary[0]["type"], "tool_response")
+
     def test_long_payloads_are_clipped_with_a_marker_that_says_how_much(self):
         big = "x" * (TRANSCRIPT_PAYLOAD_LIMIT + 123)
         rows = event_transcript_rows(_event(_resp("read_file", {"result": big})))

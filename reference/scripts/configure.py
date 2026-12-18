@@ -1117,16 +1117,20 @@ def _apply_config_updates_to_dict(cfg: dict, updates: dict) -> None:
     if "sandbox" in updates:
         sb_update = updates["sandbox"]
         if isinstance(sb_update, str):
-            cfg["sandbox"] = {"type": sb_update, "options": {}}
-        elif isinstance(sb_update, dict):
+            sb_update = {"type": sb_update}
+        if isinstance(sb_update, dict):
             current_sb = cfg.setdefault("sandbox", {})
             if "type" in sb_update:
                 new_type = sb_update["type"]
+                prev_type = current_sb.get("type")
                 current_sb["type"] = new_type
                 if new_type in ("static-only", "static"):
                     current_sb["options"] = {}
                 elif "options" in sb_update and isinstance(sb_update["options"], dict):
-                    current_sb["options"] = dict(sb_update["options"])
+                    if sb_update["options"] or new_type != prev_type:
+                        current_sb["options"] = dict(sb_update["options"])
+                elif new_type != prev_type:
+                    current_sb["options"] = {}
             elif "options" in sb_update and isinstance(sb_update["options"], dict):
                 current_opts = current_sb.setdefault("options", {})
                 current_opts.update(sb_update["options"])
@@ -1339,8 +1343,9 @@ async def ensure_configured_async(
 
     sb_type = cfg.get("sandbox", {}).get("type", "static-only")
     sb_opts = dict(cfg.get("sandbox", {}).get("options", {}))
+    sb_remote_msg = ""
     if sb_type == "remote":
-        sb_available, _ = await _check_sandbox_preflight(cfg.get("sandbox", {}))
+        sb_available, sb_remote_msg = await _check_sandbox_preflight(cfg.get("sandbox", {}))
     else:
         sb_available = sb_type in caps.get("available_sandboxes", ["static-only"])
 
@@ -1449,8 +1454,9 @@ async def ensure_configured_async(
                 cfg = {**cfg, "sandbox": dict(downgraded_sandbox)}
         elif sb_type == "remote":
             if not sb_available or sb_preflight_failed:
+                detail = f" ({sb_remote_msg})" if sb_remote_msg else ""
                 _refuse_silent_downgrade(
-                    "Remote target sandbox is unconfigured or failed preflight healthcheck."
+                    f"Remote target sandbox is unconfigured or failed preflight healthcheck.{detail}"
                 )
                 print(
                     "⚠️  [REPRO DISABLED] Operator-approved downgrade 'remote' -> 'static-only' for THIS SESSION ONLY."

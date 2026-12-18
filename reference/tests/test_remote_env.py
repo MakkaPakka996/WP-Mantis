@@ -62,6 +62,54 @@ class RemoteTargetEnvironmentTest(unittest.IsolatedAsyncioTestCase):
             target_path=str(self.local_dir),
         )
 
+    async def test_container_reset_identity_is_separate_from_poc_identity(self):
+        env = RemoteTargetEnvironment(
+            str(self.local_dir),
+            transport="container",
+            container="test-wp",
+            user="www-data",
+            reset_user="root",
+            workdir="/var/www/html",
+        )
+        normal = env._build_transport_argv("id")
+        reset = env._build_reset_transport_argv("restore")
+        self.assertIn("-u", normal)
+        self.assertIn("www-data", normal)
+        self.assertIn("-u", reset)
+        self.assertIn("root", reset)
+        self.assertNotIn("www-data", reset)
+
+        with self.assertRaises(ValueError):
+            RemoteTargetEnvironment(
+                str(self.local_dir), transport="exec", exec_argv=["/bin/sh", "-c"],
+                reset_user="root", workdir=str(self.remote_dir),
+            )
+
+    async def test_preflight_attempts_configured_reset_once_after_healthcheck_failure(self):
+        env = RemoteTargetEnvironment(
+            str(self.local_dir),
+            transport="container",
+            container="test-wp",
+            user="www-data",
+            reset_user="root",
+            workdir="/var/www/html",
+            healthcheck_cmd="curl -fsS http://127.0.0.1/ >/dev/null",
+            reset_cmd="restore-test-baseline",
+        )
+        failed = type("Result", (), {
+            "timed_out": False, "returncode": 22,
+            "stderr": b"healthcheck failed", "stdout": b"",
+        })()
+        healthy = type("Result", (), {
+            "timed_out": False, "returncode": 0,
+            "stderr": b"", "stdout": b"ok",
+        })()
+        with mock.patch("core.environments.remote_env.shutil.which", return_value="/usr/bin/docker"), \
+             mock.patch("core.environments.remote_env.run_bounded_subprocess", side_effect=[failed, healthy]), \
+             mock.patch.object(env, "_run_reset_sync") as reset:
+            await env.preflight()
+        reset.assert_called_once_with(strict=True)
+
     async def test_split_plane_preserves_host_immutability_inv4(self):
         env = self._make_exec_env()
         await env.preflight()
@@ -295,6 +343,7 @@ class RemoteTargetEnvironmentTest(unittest.IsolatedAsyncioTestCase):
             target_file=str(local_repo / "app.py"),
             run_id="r-rebuild",
             sandbox=env,
+            active_node="patcher",
         )
         from core.database import init_db
 

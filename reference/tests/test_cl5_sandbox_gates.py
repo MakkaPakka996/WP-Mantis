@@ -239,6 +239,156 @@ class SandboxGateInvariantsTest(IsolatedAsyncioTestCase):
         finally:
             current_run_context.reset(tok)
 
+    async def test_wp_dynamic_reproduction_fails_closed_without_full_reset(self):
+        called = False
+
+        async def exec_fn(cmd, timeout, env_vars, files):
+            nonlocal called
+            called = True
+            return ExecutionResult(stdout="ran", stderr="", exit_code=0, timed_out=False)
+
+        ctx = RunContext(
+            jail_dir="/tmp", db_path="", active_node="reproducer",
+            sandbox=_StubDynamicEnv(exec_fn),
+        )
+        ctx.wordpress_audit_profile = True
+        tok = current_run_context.set(ctx)
+        try:
+            result = await run_sandbox_with_evidence("php poc.php", finding_id=913)
+            self.assertFalse(called, "the PoC must not run before a full application reset")
+            self.assertFalse(result["evidence_present"])
+            self.assertFalse(result["ran"])
+            self.assertEqual(result["evidence_state"], "not_attempted")
+            self.assertIn("requires a successful full reset", result["evidence_reason"])
+        finally:
+            current_run_context.reset(tok)
+
+    async def test_wp_structured_state_delta_is_recorded_without_dynamic_confirmation(self):
+        class StateChangingEnv(_StubDynamicEnv):
+            def __init__(self):
+                super().__init__(self._run)
+                self.changed = False
+
+            async def _run(self, cmd, timeout, env_vars, files):
+                self.changed = True
+                return ExecutionResult(stdout="request completed", stderr="", exit_code=0, timed_out=False)
+
+            async def reset_for_finding(self, *, finding_id=0):
+                self.changed = False
+                return {"mode": "full-reset-command", "finding_id": finding_id}
+
+            async def capture_state(self, label=""):
+                value = "after" if self.changed else "before"
+                return {
+                    "label": label,
+                    "database": {"status": "ok", "sha256": value},
+                    "application_state": {"status": "ok", "homepage_sha256": value},
+                }
+
+        ctx = RunContext(
+            jail_dir="/tmp", db_path="", active_node="reproducer",
+            sandbox=StateChangingEnv(),
+        )
+        ctx.wordpress_audit_profile = True
+        tok = current_run_context.set(ctx)
+        try:
+            result = await run_sandbox_with_evidence("php poc.php", finding_id=914)
+            self.assertFalse(result["evidence_present"])
+            self.assertEqual(result["evidence_state"], "effect_observed")
+            self.assertTrue(result["ran"])
+            self.assertEqual(
+                {row["section"] for row in result["observed_state_changes"]},
+                {"database", "application_state"},
+            )
+            self.assertFalse(ctx.finding_evidence["914"]["reproduced"])
+            self.assertEqual(ctx.finding_evidence["914"]["evidence_state"], "effect_observed")
+            self.assertTrue(ctx.finding_evidence["914"]["target_behavior_observed"])
+            self.assertIn("structured_state_delta", ctx.finding_evidence["914"]["observation_basis"])
+        finally:
+            current_run_context.reset(tok)
+
+    async def test_wp_nonempty_response_is_recorded_without_dynamic_confirmation(self):
+        class OutputOnlyEnv(_StubDynamicEnv):
+            def __init__(self):
+                async def execute_request(cmd, timeout, env_vars, files):
+                    return ExecutionResult(
+                        stdout='{"success":true,"data":{"entry_id":17}}',
+                        stderr="", exit_code=0, timed_out=False,
+                    )
+                super().__init__(execute_request)
+
+            async def reset_for_finding(self, *, finding_id=0):
+                return {"mode": "full-reset-command", "finding_id": finding_id}
+
+        ctx = RunContext(
+            jail_dir="/tmp", db_path="", active_node="reproducer", sandbox=OutputOnlyEnv(),
+        )
+        ctx.wordpress_audit_profile = True
+        tok = current_run_context.set(ctx)
+        try:
+            result = await run_sandbox_with_evidence("curl -sS http://lab.test/action", finding_id=915)
+            self.assertFalse(result["evidence_present"])
+            self.assertEqual(result["evidence_state"], "output_observed")
+            self.assertTrue(result["output_observed"])
+            self.assertIn("success", result["output"])
+            self.assertIn("output alone is not dynamic confirmation", result["evidence_reason"])
+            self.assertFalse(ctx.finding_evidence["915"]["reproduced"])
+            self.assertEqual(ctx.finding_evidence["915"]["evidence_state"], "output_observed")
+            self.assertTrue(ctx.finding_evidence["915"]["target_behavior_observed"])
+            self.assertIn("wordpress_response_marker", ctx.finding_evidence["915"]["observation_basis"])
+        finally:
+            current_run_context.reset(tok)
+
+    async def test_dynamic_verification_transactions_are_serialized_per_run(self):
+        active = 0
+        max_active = 0
+
+        async def execute(cmd, timeout, env_vars, files):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return ExecutionResult(stdout="HTTP/1.1 200 OK\n", stderr="", exit_code=0, timed_out=False)
+
+        ctx = RunContext(
+            jail_dir="/tmp", db_path="", active_node="reproducer",
+            sandbox=_StubDynamicEnv(execute),
+        )
+        tok = current_run_context.set(ctx)
+        try:
+            first, second = await asyncio.gather(
+                run_sandbox_with_evidence("curl http://lab.test/a", finding_id=921),
+                run_sandbox_with_evidence("curl http://lab.test/b", finding_id=922),
+            )
+            self.assertEqual(max_active, 1)
+            self.assertTrue(first["execution_lock"]["serialized"])
+            self.assertTrue(second["execution_lock"]["serialized"])
+            self.assertTrue(
+                first["execution_lock"]["contended"] or second["execution_lock"]["contended"]
+            )
+            self.assertGreaterEqual(ctx.sandbox_lock_wait_count, 1)
+        finally:
+            current_run_context.reset(tok)
+
+    async def test_missing_source_file_suggests_only_existing_target_path(self):
+        from core.environments.static_env import StaticOnlyEnvironment
+
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "includes").mkdir()
+            (Path(td) / "includes" / "class-form-builder-asset.php").write_text("<?php\n", encoding="utf-8")
+            ctx = RunContext(
+                jail_dir=td, db_path="", sandbox=StaticOnlyEnvironment(target_path=td),
+            )
+            tok = current_run_context.set(ctx)
+            try:
+                result = await tool_read_file("includes/class-form-builder-assets.php")
+                self.assertIn("File not found", result)
+                self.assertIn("includes/class-form-builder-asset.php", result)
+                self.assertIn("Re-read the exact path", result)
+            finally:
+                current_run_context.reset(tok)
+
     async def test_unstarted_gce_and_gvisor_read_guest_file_never_reads_host_checkout(self):
         with tempfile.TemporaryDirectory() as td:
             planted = Path(td) / "sentinel_77"

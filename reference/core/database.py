@@ -117,6 +117,10 @@ def connect(db_path: str, timeout: Optional[float] = None,
         except sqlite3.OperationalError:
             conn.close()
             raise
+    if db_path and db_path != ":memory:":
+        parent_dir = os.path.dirname(os.path.abspath(db_path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=wait)
     if db_path != ":memory:":
         try:
@@ -295,7 +299,7 @@ def canonical_filepath(fp: str, target_file: str = "") -> str:
         # operator-declared repository root is the only base that can keep
         # the prefix, so when it is set it speaks first.
         candidates = [path_root, jail_dir]
-        if target_dir and os.path.isabs(target_dir):
+        if target_dir and os.path.isabs(target_dir) and os.path.isdir(target_dir):
             candidates.append(target_dir)
         candidates.append(os.getcwd().replace("\\", "/"))
         for base in candidates:
@@ -461,6 +465,8 @@ def _widen_findings_uniqueness_for_passes(cursor) -> None:
             symbol_source TEXT DEFAULT NULL,
             prose_signature TEXT DEFAULT NULL,
             qualified_symbol TEXT DEFAULT NULL,
+            history_lead_ids TEXT NOT NULL DEFAULT '[]',
+            entrypoint_ids TEXT NOT NULL DEFAULT '[]',
             UNIQUE(filepath, title, description, line_numbers, run_id, pass_index)
         )
     """)
@@ -471,7 +477,7 @@ def _widen_findings_uniqueness_for_passes(cursor) -> None:
             priority, signature, lineage_id, cwe, triage_reasoning, patch_diff,
             patch_status, rca_summary, embedding, code_paths, campaign,
             pass_index, merged_into_id, target_symbol, symbol_source, prose_signature,
-            qualified_symbol
+            qualified_symbol, history_lead_ids, entrypoint_ids
         )
         SELECT
             id, run_id, timestamp, filepath, title, severity, description,
@@ -480,7 +486,7 @@ def _widen_findings_uniqueness_for_passes(cursor) -> None:
             priority, signature, lineage_id, cwe, triage_reasoning, patch_diff,
             patch_status, rca_summary, embedding, COALESCE(code_paths, '[]'), campaign,
             COALESCE(pass_index, 1), merged_into_id, target_symbol, symbol_source, prose_signature,
-            qualified_symbol
+            qualified_symbol, COALESCE(history_lead_ids, '[]'), COALESCE(entrypoint_ids, '[]')
         FROM findings
     """)
     cursor.execute("DROP TABLE findings")
@@ -516,6 +522,10 @@ def _ensure_findings_additive_schema(cursor) -> None:
         cursor.execute("ALTER TABLE findings ADD COLUMN prose_signature TEXT DEFAULT NULL")
     if "qualified_symbol" not in existing_cols:
         cursor.execute("ALTER TABLE findings ADD COLUMN qualified_symbol TEXT DEFAULT NULL")
+    if "history_lead_ids" not in existing_cols:
+        cursor.execute("ALTER TABLE findings ADD COLUMN history_lead_ids TEXT NOT NULL DEFAULT '[]'")
+    if "entrypoint_ids" not in existing_cols:
+        cursor.execute("ALTER TABLE findings ADD COLUMN entrypoint_ids TEXT NOT NULL DEFAULT '[]'")
     _widen_findings_uniqueness_for_passes(cursor)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_findings_filepath ON findings(filepath)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_findings_lineage ON findings(lineage_id)")
@@ -592,6 +602,8 @@ def init_db(db_path: str):
                 symbol_source TEXT DEFAULT NULL,
                 prose_signature TEXT DEFAULT NULL,
                 qualified_symbol TEXT DEFAULT NULL,
+                history_lead_ids TEXT NOT NULL DEFAULT '[]',
+                entrypoint_ids TEXT NOT NULL DEFAULT '[]',
                 UNIQUE(filepath, title, description, line_numbers, run_id, pass_index)
             )
         """)
@@ -1490,6 +1502,25 @@ def run_belongs_to_active_target(
     return run_targets_compatible(eff_active, recorded)
 
 
+def _decode_finding_reference_ids(value: Any) -> list[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    return list(dict.fromkeys(
+        item.strip() for item in value if isinstance(item, str) and item.strip()
+    ))
+
+
+def _merge_finding_reference_ids(existing: Any, incoming: Any) -> list[str]:
+    return list(dict.fromkeys(
+        _decode_finding_reference_ids(existing) + _decode_finding_reference_ids(incoming)
+    ))
+
+
 def write_findings(db_path: str, filepath: str, findings: list, run_id: str = "", status: str = "",
                    verified_evidence: Optional[bool] = None,
                    finding_evidence: Optional[Dict[str, dict]] = None,
@@ -1884,7 +1915,8 @@ def write_findings(db_path: str, filepath: str, findings: list, run_id: str = ""
                 # restatement; a dismissal is undone only by a stamp from a
                 # sandbox-backed node, never by a report.
                 cursor.execute(
-                    "SELECT status, patch_status, patch_diff, triage_reasoning FROM findings WHERE id = ?",
+                    "SELECT status, patch_status, patch_diff, triage_reasoning, "
+                    "history_lead_ids, entrypoint_ids FROM findings WHERE id = ?",
                     (target_id,),
                 )
                 prev = cursor.fetchone()
@@ -1902,6 +1934,14 @@ def write_findings(db_path: str, filepath: str, findings: list, run_id: str = ""
                     patch_diff = str(prev[2] or "")
                 if prev and not triage_reasoning:
                     triage_reasoning = str(prev[3] or "")
+                previous_history_ids = _decode_finding_reference_ids(prev[4] if prev else None)
+                previous_entrypoint_ids = _decode_finding_reference_ids(prev[5] if prev else None)
+                finding_history_ids = _merge_finding_reference_ids(
+                    previous_history_ids, finding.get("history_lead_ids")
+                )
+                finding_entrypoint_ids = _merge_finding_reference_ids(
+                    previous_entrypoint_ids, finding.get("entrypoint_ids")
+                )
                 raw_risk_score = (
                     finding.get("mantis_risk_score")
                     if finding.get("mantis_risk_score") is not None
@@ -1916,7 +1956,7 @@ def write_findings(db_path: str, filepath: str, findings: list, run_id: str = ""
                         patch_status = ?, rca_summary = ?, code_paths = ?,
                         campaign = COALESCE(NULLIF(campaign, ''), ?),
                         target_symbol = ?, symbol_source = ?, prose_signature = ?,
-                        qualified_symbol = ?
+                        qualified_symbol = ?, history_lead_ids = ?, entrypoint_ids = ?
                     WHERE id = ?
                 """, (
                     finding_filepath,
@@ -1943,6 +1983,8 @@ def write_findings(db_path: str, filepath: str, findings: list, run_id: str = ""
                     symbol_source,
                     prose_signature or None,
                     qualified_symbol or None,
+                    json.dumps(finding_history_ids, ensure_ascii=False),
+                    json.dumps(finding_entrypoint_ids, ensure_ascii=False),
                     target_id,
                 ))
             else:
@@ -1952,15 +1994,18 @@ def write_findings(db_path: str, filepath: str, findings: list, run_id: str = ""
                     else finding.get("score")
                 )
                 normalized_risk_score = normalize_mantis_risk_score(raw_risk_score, min_score=0.0)
+                finding_history_ids = _merge_finding_reference_ids([], finding.get("history_lead_ids"))
+                finding_entrypoint_ids = _merge_finding_reference_ids([], finding.get("entrypoint_ids"))
                 cursor.execute("""
                     INSERT OR REPLACE INTO findings (
                         run_id, filepath, title, severity, description, line_numbers,
                         remediation, status, mantis_risk_score, impact_score, likelihood_score,
                         priority, signature, lineage_id, cwe, triage_reasoning, patch_diff, patch_status,
                         rca_summary, embedding, code_paths, campaign, pass_index,
-                        target_symbol, symbol_source, prose_signature, qualified_symbol
+                        target_symbol, symbol_source, prose_signature, qualified_symbol,
+                        history_lead_ids, entrypoint_ids
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     run_id,
                     finding_filepath,
@@ -1989,6 +2034,8 @@ def write_findings(db_path: str, filepath: str, findings: list, run_id: str = ""
                     symbol_source,
                     prose_signature or None,
                     qualified_symbol or None,
+                    json.dumps(finding_history_ids, ensure_ascii=False),
+                    json.dumps(finding_entrypoint_ids, ensure_ascii=False),
                 ))
 
 def update_finding_calibration(
@@ -3584,6 +3631,8 @@ def read_findings(
                     row_dict["code_paths"] = []
             else:
                 row_dict["code_paths"] = []
+            for field in ("history_lead_ids", "entrypoint_ids"):
+                row_dict[field] = _decode_finding_reference_ids(row_dict.get(field))
             rows.append(row_dict)
         return rows
 
@@ -4580,6 +4629,32 @@ def merge_findings(
             """, tuple(params))
             merged_count += cursor.rowcount
 
+        # Keep WordPress provenance when duplicate findings are folded into the
+        # surviving row. Otherwise the final entrypoint/history graph silently
+        # loses the duplicate's upstream references.
+        cursor.execute(
+            f"SELECT history_lead_ids, entrypoint_ids FROM findings "
+            f"WHERE (id = ? OR (merged_into_id = ? AND LOWER(COALESCE(status, '')) = 'duplicate_merged')) "
+            f"AND {scope_clause}",
+            (primary_id, primary_id, *scope_params),
+        )
+        provenance_rows = cursor.fetchall()
+        history_ids: list[str] = []
+        entrypoint_ids: list[str] = []
+        for row in provenance_rows:
+            history_ids = _merge_finding_reference_ids(history_ids, row[0])
+            entrypoint_ids = _merge_finding_reference_ids(entrypoint_ids, row[1])
+        cursor.execute(
+            f"UPDATE findings SET history_lead_ids = ?, entrypoint_ids = ? "
+            f"WHERE id = ? AND {scope_clause}",
+            (
+                json.dumps(history_ids, ensure_ascii=False),
+                json.dumps(entrypoint_ids, ensure_ascii=False),
+                primary_id,
+                *scope_params,
+            ),
+        )
+
         return merged_count
 
 
@@ -4637,7 +4712,7 @@ def consolidate_duplicate_findings(
             dict(r)
             for r in cursor.execute(
                 f"SELECT id, title, status, mantis_risk_score, impact_score, likelihood_score,"
-                f" priority, patch_diff, patch_status FROM findings"
+                f" priority, patch_diff, patch_status, history_lead_ids, entrypoint_ids FROM findings"
                 f" WHERE run_id = ? AND id IN ({placeholders})",
                 (str(run_id), *cand_ids),
             ).fetchall()
@@ -4681,6 +4756,16 @@ def consolidate_duplicate_findings(
                 if not best_pstat and str(other.get("patch_status") or "").upper() != "VERIFIED_SECURE":
                     best_pstat = str(other.get("patch_status") or "")
 
+        merged_history_ids: list[str] = []
+        merged_entrypoint_ids: list[str] = []
+        for row in open_rows:
+            merged_history_ids = _merge_finding_reference_ids(
+                merged_history_ids, row.get("history_lead_ids")
+            )
+            merged_entrypoint_ids = _merge_finding_reference_ids(
+                merged_entrypoint_ids, row.get("entrypoint_ids")
+            )
+
         cursor.execute(
             """
             UPDATE findings
@@ -4689,10 +4774,23 @@ def consolidate_duplicate_findings(
                 likelihood_score = COALESCE(?, likelihood_score),
                 priority = COALESCE(?, priority),
                 patch_diff = CASE WHEN COALESCE(patch_diff, '') = '' THEN ? ELSE patch_diff END,
-                patch_status = CASE WHEN COALESCE(patch_status, '') = '' THEN ? ELSE patch_status END
+                patch_status = CASE WHEN COALESCE(patch_status, '') = '' THEN ? ELSE patch_status END,
+                history_lead_ids = ?,
+                entrypoint_ids = ?
             WHERE id = ? AND run_id = ?
             """,
-            (best_score, best_imp, best_lik, best_pri, best_diff, best_pstat, elected_id, str(run_id)),
+            (
+                best_score,
+                best_imp,
+                best_lik,
+                best_pri,
+                best_diff,
+                best_pstat,
+                json.dumps(merged_history_ids, ensure_ascii=False),
+                json.dumps(merged_entrypoint_ids, ensure_ascii=False),
+                elected_id,
+                str(run_id),
+            ),
         )
 
         merged = 0

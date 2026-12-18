@@ -1,0 +1,133 @@
+{
+  "policy_name": "WP-Mantis Patchstack 2026 focus gate",
+  "policy_version": "2026.12.17",
+  "source_url": "https://patchstack.com/database/report",
+  "supporting_source_url": "https://patchstack.com/articles/bug-bounty-guidelines-rules/",
+  "historical_announcement_url": "https://patchstack.com/articles/the-future-of-the-patchstack-bug-bounty-program/",
+  "rules_checked_on": "2026-12-17",
+  "deep_dive_classes": [
+    "rce_code_execution",
+    "shortcode_execution",
+    "arbitrary_upload",
+    "arbitrary_delete",
+    "arbitrary_download",
+    "privilege_escalation",
+    "sqli",
+    "insecure_deserialization",
+    "php_object_injection",
+    "lfi_rfi",
+    "xss",
+    "ssrf"
+  ],
+  "conditional_asset_classes": [
+    "arbitrary_settings_change",
+    "bac_idor",
+    "csrf",
+    "race_condition",
+    "dos",
+    "business_logic",
+    "pii_disclosure",
+    "coupon_promo",
+    "other"
+  ],
+  "notes_only_default_classes": [
+    "arbitrary_settings_change",
+    "bac_idor",
+    "csrf",
+    "race_condition",
+    "dos",
+    "business_logic",
+    "pii_disclosure",
+    "coupon_promo",
+    "other"
+  ],
+  "out_of_scope_classes": [
+    "open_redirect",
+    "clickjacking",
+    "css_html_injection",
+    "full_path_disclosure",
+    "rate_limit_missing",
+    "captcha_bypass",
+    "ip_spoofing",
+    "low_privilege_registration",
+    "csv_injection",
+    "expected_functionality"
+  ],
+  "security_assets_for_impact_exception": [
+    "site_control",
+    "plugin_theme_code",
+    "administrator_account",
+    "credentials_or_tokens",
+    "payment_or_store_credit",
+    "paid_order",
+    "sensitive_document",
+    "sensitive_customer_records",
+    "password_hashes",
+    "backup_or_sql_files",
+    "service_availability"
+  ],
+  "patchstack_xp_type_multipliers": {
+    "rce_code_execution": 3.0,
+    "arbitrary_upload": 3.0,
+    "arbitrary_delete": 3.0,
+    "privilege_escalation": 3.0,
+    "sqli": 2.0,
+    "insecure_deserialization": 2.0,
+    "arbitrary_download": 1.5,
+    "privilege_escalation_to_non_admin": 1.5,
+    "php_object_injection": 1.0,
+    "lfi_rfi": 1.0,
+    "csrf": 0.25,
+    "race_condition": 0.2,
+    "default": 1.0
+  },
+  "patchstack_privilege_multipliers": {
+    "unauthenticated": 2.0,
+    "subscriber": 1.0,
+    "customer": 1.0,
+    "contributor_mvd_only": 0.75,
+    "not_eligible": 0.0
+  },
+  "patchstack_active_install_multipliers": [
+    {"minimum": 5000000, "multiplier": 10.0},
+    {"minimum": 3200000, "multiplier": 9.0},
+    {"minimum": 1600000, "multiplier": 8.0},
+    {"minimum": 800000, "multiplier": 7.0},
+    {"minimum": 400000, "multiplier": 6.0},
+    {"minimum": 200000, "multiplier": 5.0},
+    {"minimum": 100000, "multiplier": 4.0},
+    {"minimum": 50000, "multiplier": 3.0},
+    {"minimum": 25000, "multiplier": 2.0},
+    {"minimum": 10000, "multiplier": 1.0},
+    {"minimum": 5000, "multiplier": 0.75},
+    {"minimum": 1000, "multiplier": 0.5},
+    {"minimum": 0, "multiplier": 0.25}
+  ],
+  "patchstack_xp_penalty_rules": {
+    "single_condition_multiplier": 0.5,
+    "multiple_conditions_multiplier": 0.25,
+    "conditions": [
+      "user_interaction_required",
+      "high_attack_complexity_mvdp",
+      "php_object_injection_without_own_pop_chain"
+    ]
+  },
+  "focus_sort_prerequisite_weights": {
+    "public": 1.0,
+    "attacker_controlled": 1.0,
+    "low_cost_discoverable": 0.9,
+    "not_applicable": 1.0,
+    "unknown": 0.5,
+    "private_victim_data": 0.1,
+    "secret_or_token": 0.1,
+    "internal_non_discoverable_id": 0.1
+  },
+  "focus_sort_impact_weights": {
+    "none": 0.1,
+    "low": 0.3,
+    "moderate": 0.7,
+    "high": 1.0,
+    "unknown": 0.4
+  },
+  "important": "Current report-form scope controls WP-Mantis eligibility review; supporting rules pages may contain older or differently scoped XP wording. The May 29, 2026 announcement is historical context. Patchstack 2026 role, vulnerability-type, active-install, and XP-penalty (Rule 14.1) multipliers are stored separately from WP-Mantis's focus_sort score. Their product without CVSS is only a documented multiplier component, not final XP, severity, eligibility, acceptance, or vulnerability confirmation; the current report form says mVDP Contributor reports may no longer receive XP. Positive-AXP precedent matches are historical references only and never change any gate. VDP badges are observation-time plugin-page labels, not proof of submission-time program route. Rules checked on 2026-12-17; re-check before submission because Patchstack can change them without notice."
+}

@@ -53,7 +53,17 @@ from .structural_tools import (
     find_callees,
     get_function_boundary,
 )
-from .wordpress_history_tools import collect_wordpress_plugin_history
+from .wordpress_history_tools import collect_wordpress_plugin_history, get_wordpress_history_data
+from .wordpress_release_diff_tools import collect_wordpress_release_diff
+from .wordpress_history_review_tools import record_wordpress_history_review, get_wordpress_history_review
+from .wordpress_entrypoint_tools import record_wordpress_entrypoints, get_wordpress_entrypoints
+from .wordpress_audit_tools import (
+    build_wordpress_path_candidates,
+    get_wordpress_path_candidates,
+    get_wordpress_audit_coverage,
+    record_wordpress_audit_coverage,
+)
+from .wordpress_policy_tools import record_wordpress_policy_decisions, get_wordpress_policy_decisions
 
 TOOLS: dict[str, object] = {
     "read_file": read_file,
@@ -90,4 +100,16 @@ TOOLS: dict[str, object] = {
     "find_callees": find_callees,
     "get_function_boundary": get_function_boundary,
     "collect_wordpress_plugin_history": collect_wordpress_plugin_history,
+    "get_wordpress_history_data": get_wordpress_history_data,
+    "collect_wordpress_release_diff": collect_wordpress_release_diff,
+    "record_wordpress_history_review": record_wordpress_history_review,
+    "get_wordpress_history_review": get_wordpress_history_review,
+    "record_wordpress_entrypoints": record_wordpress_entrypoints,
+    "get_wordpress_entrypoints": get_wordpress_entrypoints,
+    "build_wordpress_path_candidates": build_wordpress_path_candidates,
+    "get_wordpress_path_candidates": get_wordpress_path_candidates,
+    "get_wordpress_audit_coverage": get_wordpress_audit_coverage,
+    "record_wordpress_audit_coverage": record_wordpress_audit_coverage,
+    "record_wordpress_policy_decisions": record_wordpress_policy_decisions,
+    "get_wordpress_policy_decisions": get_wordpress_policy_decisions,
 }

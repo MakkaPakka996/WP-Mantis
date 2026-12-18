@@ -59,7 +59,7 @@ from core.database import init_db, read_findings, read_risk_scores, update_statu
 from core.sandbox import build_sandbox
 from core.graph_loader import load_workflow_from_json, DEFAULT_SEED_PROMPT, prefix_reuse_applies
 from core.context import RunContext, current_run_context
-from core.transcript import TranscriptWriter, event_transcript_rows
+from core.transcript import TranscriptWriter, capture_text, event_transcript_rows
 from core.paths import resolve_db_path
 from core.config import (
     ConfigValidationError,
@@ -930,6 +930,11 @@ async def _drive_campaign(
     current_active_node: str | None = None
     streamed_partial_text: bool = False
     ctx_init = current_run_context.get()
+    campaign_resource = str(
+        (getattr(ctx_init, "artifact_resource", "") or getattr(ctx_init, "target_file", "") or filepath)
+        if ctx_init is not None else filepath
+    )
+    campaign_pass = max(1, int(getattr(ctx_init, "pass_index", 1) or 1))
     is_parallel = bool(ctx_init and int(getattr(ctx_init, "parallel_workers", 1) or 1) > 1)
     camp_tag = ""
     if filepath:
@@ -947,21 +952,56 @@ async def _drive_campaign(
     stage_tool_calls = 0
     stage_errors: list[str] = []
     stage_recovered = False
+    stage_id = ""
+    previous_stage_id = ""
+    incomplete_stages: set[str] = set()
+    graph_finished = False
 
-    def _write_stage_row(kind: str, node: str, *, recovered: bool = False) -> None:
-        if transcript is None or not node:
+    def _write_stage_row(kind: str, node: str, *, recovered: bool = False, interrupted: bool = False) -> None:
+        if not node:
+            return
+        ctx_stage = current_run_context.get()
+        incomplete_reasons = list(
+            (getattr(ctx_stage, "stage_incomplete_reasons", {}) or {}).get(node, [])
+        ) if ctx_stage is not None else []
+        if stage_errors and not recovered and not incomplete_reasons:
+            incomplete_reasons = ["Unrecovered model or workflow event error(s): " + ", ".join(stage_errors)]
+        if interrupted:
+            incomplete_reasons.append("Workflow interrupted before this stage completed.")
+        if kind == "stage_exit" and incomplete_reasons:
+            incomplete_stages.add(node)
+            if ctx_stage is not None and node not in ctx_stage.incomplete_stages:
+                ctx_stage.incomplete_stages.append(node)
+        if transcript is None:
             return
         payload = {
             "type": kind,
             "node": node,
-            "input": stage_input[:4000],
-            "output": stage_output[:8000],
+            "stage_id": stage_id,
+            "previous_stage_id": previous_stage_id,
+            "preview_clipped": len(stage_input) > 4000 or len(stage_output) > 8000,
             "tool_calls": stage_tool_calls,
             "errors": list(stage_errors),
             "recovered": bool(recovered),
-            "campaign": camp_tag if is_parallel else "",
+            "completion": (
+                "running" if kind == "stage_enter"
+                else ("incomplete" if incomplete_reasons else "completed")
+            ),
+            "incomplete_reasons": incomplete_reasons,
+            "campaign": campaign_resource,
+            "pass_index": campaign_pass,
         }
+        sink = getattr(transcript, "store_text", None)
+        payload["transition"] = capture_text(payload, "transition", stage_input, 4000, sink)
+        payload["output_preview"] = capture_text(payload, "output_preview", stage_output, 8000, sink)
         transcript.write([payload])
+
+    def _clear_stage_incomplete(node: str) -> None:
+        """Consume a stage's failure marker only after its exit row is written."""
+        ctx_stage = current_run_context.get()
+        reasons_by_stage = getattr(ctx_stage, "stage_incomplete_reasons", None)
+        if isinstance(reasons_by_stage, dict) and node in reasons_by_stage:
+            reasons_by_stage[node] = []
 
     def _flush_parallel_lines(*, force: bool = False) -> None:
         if not is_parallel or not line_buf:
@@ -1012,9 +1052,13 @@ async def _drive_campaign(
                     _flush_parallel_lines(force=True)
                     if current_active_node:
                         _write_stage_row("stage_exit", current_active_node, recovered=stage_recovered)
+                        _clear_stage_incomplete(current_active_node)
+                    previous_node = current_active_node or ""
+                    previous_stage_id = stage_id
+                    stage_id = uuid.uuid4().hex if transcript is not None else ""
                     current_active_node = node_name
                     streamed_partial_text = False
-                    stage_input = f"previous_node={node_path.rsplit('/', 1)[0] if '/' in node_path else ''}; route={route or ''}"
+                    stage_input = f"previous_node={previous_node}; route={route or ''}"
                     stage_output = ""
                     stage_tool_calls = 0
                     stage_errors = []
@@ -1048,11 +1092,18 @@ async def _drive_campaign(
                         update_status(db_path, filepath, run_id, new_status, campaign=filepath)
 
             if transcript is not None:
-                transcript.write(event_transcript_rows(
+                event_rows = event_transcript_rows(
                     event,
                     node=event_node_name,
-                    campaign=camp_tag if is_parallel else "",
-                ))
+                    campaign=campaign_resource,
+                    full_text_sink=getattr(transcript, "store_text", None),
+                )
+                for row in event_rows:
+                    row["pass_index"] = campaign_pass
+                if stage_id:
+                    for row in event_rows:
+                        row["stage_id"] = stage_id
+                transcript.write(event_rows)
 
             if event_node_name == current_active_node:
                 event_parts = getattr(getattr(event, "content", None), "parts", None) or []
@@ -1097,6 +1148,13 @@ async def _drive_campaign(
                 _flush_parallel_lines(force=True)
                 err_msg = getattr(event, "error_message", None) or f"ADK Event error: {err_code}"
                 stage_errors.append(str(err_code))
+                diagnostic_node = node_path or current_active_node or "unknown"
+                ctx_error = current_run_context.get()
+                if ctx_error is not None and hasattr(ctx_error, "stage_incomplete_reasons"):
+                    reasons = ctx_error.stage_incomplete_reasons.setdefault(current_active_node or "unknown", [])
+                    detail = f"{err_code}: {str(err_msg)[:500]}"
+                    if detail not in reasons:
+                        reasons.append(detail)
                 # Decided from the error CODE, which names an exception class
                 # or a provider status, never from the message: ADK copies
                 # model-authored text (a malformed call's finish message) into
@@ -1120,9 +1178,15 @@ async def _drive_campaign(
                 if str(err_code) == "NodeContextExhausted":
                     print(f"\n[CONTEXT CONTINUATION] {err_msg}", file=sys.stderr)
                 else:
-                    node_key = node_path or current_active_node or "unknown"
+                    node_key = diagnostic_node
                     pending_node_errors[node_key] = str(err_code)
-                    print(f"\n[EVENT ERROR {err_code}] {err_msg}", file=sys.stderr)
+                    finish_reason = getattr(event, "finish_reason", None)
+                    finish_reason = getattr(finish_reason, "name", None) or finish_reason
+                    finish_note = f" finish_reason={finish_reason}" if finish_reason else ""
+                    print(
+                        f"\n[EVENT ERROR node={diagnostic_node} code={err_code}{finish_note}] {err_msg}",
+                        file=sys.stderr,
+                    )
             else:
                 if not getattr(event, "partial", False):
                     node_key = node_path or current_active_node or "unknown"
@@ -1146,8 +1210,11 @@ async def _drive_campaign(
                         )
                     ):
                         pending_node_errors.pop(node_key, None)
-                        if node_key == current_active_node:
+                        if event_node_name == current_active_node:
                             stage_recovered = True
+                            ctx_recovered = current_run_context.get()
+                            if ctx_recovered is not None:
+                                ctx_recovered.stage_incomplete_reasons[current_active_node] = []
 
                 if hasattr(event, 'content') and event.content:
                     is_partial = getattr(event, "partial", False)
@@ -1295,6 +1362,7 @@ async def _drive_campaign(
                                 cprint(f"\n{pfx}[TOOL FEEDBACK: {fn_name}] {resp_text}", flush=True)
                             else:
                                 cprint(f"\n{pfx}[TOOL RESPONSE: {fn_name}] {resp_text[:500]}", flush=True)
+        graph_finished = True
     except LlmCallsLimitExceededError as le:
         limit_val = budget_controller.config.max_llm_calls if budget_controller else 500
         raise BudgetExceededError(
@@ -1312,7 +1380,11 @@ async def _drive_campaign(
         raise
     finally:
         if current_active_node:
-            _write_stage_row("stage_exit", current_active_node, recovered=stage_recovered)
+            _write_stage_row(
+                "stage_exit", current_active_node, recovered=stage_recovered,
+                interrupted=not graph_finished,
+            )
+            _clear_stage_incomplete(current_active_node)
         # Session trajectories are retained in session_service database for auditability and rehydration
         _flush_parallel_lines(force=True)
         try:
@@ -1323,7 +1395,13 @@ async def _drive_campaign(
             pass
             
     print("\n" + "-" * 60)
-    return bool(fatal_tool_errors or pending_node_errors)
+    if incomplete_stages:
+        print(
+            "[WORKFLOW INCOMPLETE] Stage(s) did not complete: "
+            + ", ".join(sorted(incomplete_stages)),
+            file=sys.stderr,
+        )
+    return bool(fatal_tool_errors or pending_node_errors or incomplete_stages)
 
 # The directory a repository keeps Mantis's own state in (a committed
 # knowledge export lives at .mantis/knowledge). Never a scan target.
@@ -1857,6 +1935,56 @@ _WORK_PLAN_DISCLOSURE: dict = {"focus": ""}
 _SPEND_REPORT: dict = {"controller": None}
 
 
+def _export_run_report(db_path: str, run_id: str, target: str, transcript_path: str,
+                       writer: Optional[TranscriptWriter], *,
+                       include_wp_verification_manifest: bool = False) -> None:
+    """Keep export health separate from the process exit code."""
+    result = {"status": "pending"}
+    _SPEND_REPORT["report_export"] = result
+    if writer is not None and writer.write_error:
+        result["transcript_error"] = writer.write_error
+    if writer is not None and getattr(getattr(writer, "payloads", None), "error", ""):
+        result["payload_error"] = writer.payloads.error
+    try:
+        from core.report_export import export_run_artifacts
+
+        exported = export_run_artifacts(
+            db_path, run_id, target, transcript_path=transcript_path, require_run_id=True,
+            execution_status=_SPEND_REPORT.get("execution_status", "unknown"),
+            include_wp_verification_manifest=include_wp_verification_manifest,
+        )
+        _SPEND_REPORT["completion"] = exported["completion"]
+        info = exported["timeline_info"]
+        result["timeline"] = info
+        result["failed_files"] = exported["failed_sidecars"]
+        if exported.get("wp_verification_manifest"):
+            result["wp_verification_manifest"] = exported["wp_verification_manifest"]
+            print(f"📄 WordPress 动态验证候选清单: {exported['wp_verification_manifest']}")
+        if exported.get("wp_verification_manifest_error"):
+            result["wp_verification_manifest_error"] = exported["wp_verification_manifest_error"]
+        damaged = transcript_path and (
+            not info["events"] or info["malformed"] or info["read_error"]
+            or info["missing_sequence"] or info["duplicate_sequence"] or info["missing_time"]
+            or info["missing_stage_id"] or info["unpaired_stage_visits"]
+            or info["broken_stage_links"] or info.get("unrecoverable_clipped", info["clipped"])
+            or info.get("missing_campaign") or info.get("missing_pass_index")
+        )
+        incomplete = (
+            damaged or result["failed_files"] or result.get("transcript_error")
+            or result.get("payload_error") or result.get("wp_verification_manifest_error")
+        )
+        result["status"] = "partial" if incomplete else "complete"
+        if incomplete:
+            print(f"[REPORT EXPORT WARNING] {result}", file=sys.stderr)
+        print(f"\n📝 运行报告 {exported.get('sidecar_report') or exported['report_artifact']}")
+        for name, path in exported.items():
+            if name.startswith("sidecar_") and name != "sidecar_report":
+                print(f"📄 {name.removeprefix('sidecar_')}: {path}")
+    except Exception as exc:
+        result.update(status="failed", error_type=type(exc).__name__)
+        print(f"[REPORT EXPORT WARNING] {exc}", file=sys.stderr)
+
+
 def _post_run_llm_kwargs(fallback_controller: Any, paused: bool) -> dict:
     """Budget kwargs for the post-run consolidation and aggregate report:
     meter them on the run's controller, and keep them off the LLM once the
@@ -1869,13 +1997,15 @@ def _post_run_llm_kwargs(fallback_controller: Any, paused: bool) -> dict:
 
 
 def _note_campaign_spend(scan_item: str, files: list, scope: Optional[BudgetController],
-                         status: str, pause_trigger: str = "", elapsed_seconds: float = 0.0) -> None:
+                         status: str, pause_trigger: str = "", elapsed_seconds: float = 0.0,
+                         incomplete_stages: Optional[list[str]] = None) -> None:
     """Records how one campaign ended, and what it spent, for --spend-report.
 
     A driver that runs several changed files in one process needs each one's
     outcome, which the run's totals and exit code cannot give: one campaign
     can finish while the next is stopped at its own token share. `status` is
-    "done", "failed" or "paused"; `files` the campaign's changed files (its
+    "done", "incomplete", "review_incomplete", "failed" or "paused";
+    `files` the campaign's changed files (its
     scope when the run named none). The first word on a campaign stands: a
     later error in the same iteration (a replan's budget stop) does not undo
     an outcome already reached. The report is rewritten here when the run
@@ -1900,6 +2030,7 @@ def _note_campaign_spend(scan_item: str, files: list, scope: Optional[BudgetCont
             # The nodes this campaign entered, in order: its own graph walk,
             # where the run-level "nodes" is every campaign's merged.
             "nodes": list(getattr(scope, "node_visit_counts", {}) or {}),
+            "incomplete_stages": list(incomplete_stages or []),
         }
     except Exception as exc:
         print(f"[SPEND REPORT WARNING] campaign {scan_item}: {exc}", file=sys.stderr)
@@ -1930,6 +2061,13 @@ def write_spend_report(path: str, exit_code: Optional[int]) -> bool:
     if prior_calls > 0:
         report["llm_calls"] = int(report.get("llm_calls") or 0) + prior_calls
     report["exit_code"] = exit_code
+    for key in ("knowledge_db_path", "sessions_db_path", "transcript_path", "runtime_config"):
+        if key in _SPEND_REPORT:
+            report[key] = _SPEND_REPORT[key]
+    if "completion" in _SPEND_REPORT:
+        report["completion"] = _SPEND_REPORT["completion"]
+    if "report_export" in _SPEND_REPORT:
+        report["report_export"] = dict(_SPEND_REPORT["report_export"])
     report["nodes"] = list(_SPEND_REPORT.get("nodes") or [])
     report["campaigns"] = list((_SPEND_REPORT.get("campaigns") or {}).values())
     # The session store's size on disk, for the operator's pruning decision;
@@ -4366,8 +4504,13 @@ async def pipeline(
     max_input_tokens: Optional[int] = None,
     no_memory: bool = False,
     intra_run_learning: bool = False,
+    verification_manifest_path: str = "",
+    verification_source_db_path: str = "",
 ):
     """Main pipeline loop compiled declaratively from JSON specification."""
+    report_path = _SPEND_REPORT.get("path", "")
+    _SPEND_REPORT.clear()
+    _SPEND_REPORT.update({"controller": None, "path": report_path, "report_export": {"status": "not_reached"}})
     if max_input_tokens is not None and max_input_tokens > 0:
         os.environ["MANTIS_MAX_INPUT_TOKENS"] = str(int(max_input_tokens))
     # SQLite serializes writers, and every parallel campaign writes findings
@@ -4495,6 +4638,7 @@ async def pipeline(
 
     try:
         effective_load_local = False if (objective or "workflows/recipes" in str(workflow_path)) else load_local
+        wordpress_mode = "verification" if verification_manifest_path else "static"
         workflow, config = load_workflow_from_json(
             workflow_path,
             model_override=model_override,
@@ -4505,6 +4649,7 @@ async def pipeline(
             reasoning_effort_override=reasoning_effort_override,
             load_local=effective_load_local,
             depth_reasoning_effort=depth_reasoning_effort,
+            wordpress_mode=wordpress_mode,
         )
     except ConfigValidationError as e:
         print(f"Configuration Error: {e}", file=sys.stderr)
@@ -4537,6 +4682,53 @@ async def pipeline(
         return 1
     config = {**config, "db_path": db_path}
     init_db(db_path)
+
+    verification_source_db = ""
+    if verification_manifest_path and verification_source_db_path:
+        try:
+            verification_source_db = resolve_db_path(verification_source_db_path)
+        except PermissionError as pe:
+            print(f"Error: invalid --verification-source-db: {pe}", file=sys.stderr)
+            return EXIT_USAGE
+        if not os.path.isfile(verification_source_db):
+            print(
+                f"Error: --verification-source-db does not exist: {verification_source_db}",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+
+    verification_manifest: Optional[dict] = None
+    verification_candidates: list[dict] = []
+    if verification_manifest_path:
+        if not bool(config.get("wordpress_audit_profile")):
+            print("Error: --verify-manifest is only supported by the WP-Mantis WordPress workflow.", file=sys.stderr)
+            return EXIT_USAGE
+        if resume_run_id:
+            print("Error: --verify-manifest starts a new verification run; do not combine it with --resume.", file=sys.stderr)
+            return EXIT_USAGE
+        sandbox_config_check = config.get("sandbox") or {}
+        reset_options = sandbox_config_check.get("options") or {}
+        if sandbox_config_check.get("type") != "remote":
+            print("Error: dynamic verification requires the remote sandbox for runtime plugin fingerprinting.", file=sys.stderr)
+            return EXIT_USAGE
+        if not (reset_options.get("reset_cmd") or reset_options.get("reset_argv")):
+            print(
+                "Error: dynamic verification requires sandbox.options.reset_cmd or reset_argv "
+                "so every finding starts from a clean WordPress state.", file=sys.stderr,
+            )
+            return EXIT_USAGE
+        if not reset_options.get("runtime_target_path"):
+            print(
+                "Error: dynamic verification requires sandbox.options.runtime_target_path "
+                "to verify the Docker plugin matches the static source snapshot.", file=sys.stderr,
+            )
+            return EXIT_USAGE
+        try:
+            from core.wp_verification import load_and_validate_manifest
+            verification_manifest = load_and_validate_manifest(verification_manifest_path, str(target_path))
+        except Exception as exc:
+            print(f"Error: invalid WP-Mantis verification manifest: {exc}", file=sys.stderr)
+            return EXIT_USAGE
 
     # What this run IS, for the coverage ledger: the loader hashed the
     # resolved graph (node ids, tools, models, final prompts, sandbox tier)
@@ -4645,10 +4837,38 @@ async def pipeline(
                 "target_root": _run_target_anchor,
                 "target": _run_exact_target,
                 "finalized": False,
+                **({
+                    "run_mode": "wordpress_dynamic_verification",
+                    "source_run_id": verification_manifest.get("source_run_id"),
+                    "verification_manifest": os.path.abspath(verification_manifest_path),
+                } if verification_manifest else {"run_mode": "wordpress_static_discovery" if config.get("wordpress_audit_profile") else "standard"}),
             },
         )
     except Exception as exc:
         print(f"[RUN LEDGER WARNING] {exc}", file=sys.stderr)
+    if verification_manifest:
+        try:
+            from core.wp_verification import clone_manifest_findings, resolve_verification_source_db
+            effective_source_db = resolve_verification_source_db(
+                db_path,
+                verification_manifest_path,
+                verification_manifest,
+                explicit_source_db=verification_source_db or "",
+            )
+            if not verification_source_db and effective_source_db != db_path:
+                print(
+                    f"[WP VERIFICATION] Auto-resolved source DB: {effective_source_db}",
+                    file=sys.stderr,
+                )
+            verification_candidates = clone_manifest_findings(
+                db_path,
+                verification_manifest,
+                run_id,
+                source_db_path=effective_source_db or None,
+            )
+        except Exception as exc:
+            print(f"Error: could not prepare isolated verification findings: {exc}", file=sys.stderr)
+            return EXIT_USAGE
     if run_model:
         from core.config import resolve_context_limit, resolve_input_token_cap
 
@@ -4703,6 +4923,23 @@ async def pipeline(
     # Kept where the process exit path can reach it: --spend-report writes
     # this controller's totals however the run ends.
     _SPEND_REPORT["controller"] = budget_ctrl
+    _SPEND_REPORT["knowledge_db_path"] = os.path.abspath(db_path)
+    _SPEND_REPORT["transcript_path"] = os.path.abspath(transcript_out) if transcript_out else ""
+    sandbox_config = config.get("sandbox") or {}
+    sandbox_options = sandbox_config.get("options") or {}
+    _SPEND_REPORT["runtime_config"] = {
+        "workflow_path": os.path.abspath(workflow_path),
+        "default_model": config.get("default_model"),
+        "resolved_node_models": list(config.get("resolved_node_models") or []),
+        "reasoning_effort": config.get("reasoning_effort"),
+        "sandbox_type": sandbox_config.get("type"),
+        "sandbox_options": {key: sandbox_options[key] for key in (
+            "container", "container_tool", "transport", "workdir", "user", "timeout_seconds", "runtime_target_path",
+        ) if key in sandbox_options},
+        "reset_configured": bool(sandbox_options.get("reset_cmd") or sandbox_options.get("reset_argv")),
+        "wordpress_execution_mode": "verification" if verification_manifest else ("static" if config.get("wordpress_audit_profile") else "standard"),
+        "source_run_id": verification_manifest.get("source_run_id") if verification_manifest else None,
+    }
     if resume_run_id:
         try:
             from core.cost import prior_run_llm_calls
@@ -4845,23 +5082,38 @@ async def pipeline(
         "_depth_explicit": depth is not None,
         **({"path_root": str(resolved_path_root)} if resolved_path_root else {}),
     }
-    targets_to_scan, astm, scan_mode = resolve_scan_targets(
-        target_path,
-        config,
-        discovered_files,
-        precomputed_astm=precomputed_astm,
-        token_budget=resolved_budget.max_tokens,
-        db_path=db_path,
-        scope_out=scan_scope,
-        changed_files_override=changed_files_override,
-    )
+    if verification_manifest:
+        # Verification consumes only the ordered, source-pinned candidate list.
+        # It does not invoke the static survey/planner or re-audit the repository.
+        targets_to_scan = list(dict.fromkeys(str(row["filepath"]) for row in verification_candidates))
+        astm = None
+        scan_mode = SCAN_MODE_WHOLE
+        total_passes = 1
+        passes = 1
+        passes_explicit = True
+        parallel = 1
+        print(
+            f"[WP VERIFICATION] {len(verification_candidates)} static candidate(s) loaded; "
+            "running one candidate at a time, then one Patchstack/report finalizer."
+        )
+    else:
+        targets_to_scan, astm, scan_mode = resolve_scan_targets(
+            target_path,
+            config,
+            discovered_files,
+            precomputed_astm=precomputed_astm,
+            token_budget=resolved_budget.max_tokens,
+            db_path=db_path,
+            scope_out=scan_scope,
+            changed_files_override=changed_files_override,
+        )
     if saved_plan and saved_plan.get("targets"):
         targets_to_scan = list(saved_plan["targets"])
     if saved_plan and saved_plan.get("passes") is not None and not passes_explicit and int(passes or 1) <= 1:
         total_passes = max(1, int(saved_plan["passes"]))
         if total_passes > 1 or saved_plan.get("passes_explicit"):
             banner_resume_flags["--passes"] = total_passes
-    elif not passes_explicit and int(passes or 1) <= 1:
+    elif not verification_manifest and not passes_explicit and int(passes or 1) <= 1:
         depth_passes = (
             depth_profile.small_target_passes
             if scan_mode == SCAN_MODE_WHOLE and len(discovered_files) <= 15
@@ -5511,7 +5763,27 @@ async def pipeline(
     # percentage all count ground examined, and a five-member campaign examines
     # five pieces of ground, not one.
     campaign_groups: list[dict] = []
-    if plan_groups:
+    if verification_manifest:
+        campaign_groups = [
+            {
+                "targets": [str(candidate["filepath"])],
+                "hypothesis": None,
+                "chain": None,
+                "verification_finding_id": int(candidate["verification_finding_id"]),
+                "verification_source_finding_id": int(candidate["source_finding_id"]),
+                "verification_description": str(candidate.get("description") or ""),
+                "verification_priority": int(candidate.get("priority") or index),
+                "verification_finalizer": False,
+            }
+            for index, candidate in enumerate(verification_candidates, 1)
+        ]
+        campaign_groups.append({
+            "targets": [str(target_path)],
+            "hypothesis": None,
+            "chain": None,
+            "verification_finalizer": True,
+        })
+    elif plan_groups:
         _flat_rank = {t: i for i, t in enumerate(targets_to_scan)}
         campaign_groups = sorted(
             plan_groups,
@@ -5693,13 +5965,38 @@ async def pipeline(
 
     print(f"Compiling Graph Pipeline. Target: {target_path} ({len(discovered_files)} source file(s) indexed)")
 
+    test_sandbox = None
     try:
         test_sandbox = build_sandbox(config.get("sandbox", {}), targets_to_scan[0])
         await test_sandbox.preflight()
-        await test_sandbox.aclose()
+        if verification_manifest:
+            fingerprint_runtime = getattr(test_sandbox, "fingerprint_runtime_target", None)
+            if not callable(fingerprint_runtime):
+                raise RuntimeError("Configured dynamic sandbox cannot verify runtime_target_path.")
+            runtime_snapshot = await fingerprint_runtime()
+            expected_snapshot = verification_manifest.get("source_snapshot") or {}
+            if runtime_snapshot.get("sha256") != expected_snapshot.get("sha256"):
+                raise RuntimeError(
+                    "Docker plugin source differs from the static audit snapshot "
+                    f"(static sha256={expected_snapshot.get('sha256')}, "
+                    f"runtime sha256={runtime_snapshot.get('sha256')})."
+                )
+            from core.wp_verification import require_readonly_runtime_target
+            require_readonly_runtime_target(runtime_snapshot)
+            print(
+                f"[WP VERIFICATION] Runtime plugin matches source snapshot "
+                f"({runtime_snapshot.get('file_count')} files, read-only mount="
+                f"{runtime_snapshot.get('mount_point')}, sha256={runtime_snapshot.get('sha256')})."
+            )
     except (ValueError, TypeError, RuntimeError) as e:
         print(f"Sandbox Configuration Error: {e}", file=sys.stderr)
         return 1
+    finally:
+        if test_sandbox is not None:
+            try:
+                await test_sandbox.aclose()
+            except Exception:
+                pass
 
     compaction_config = None
     use_compaction = config.get("enable_compaction", False) if enable_compaction is None else enable_compaction
@@ -5779,6 +6076,7 @@ async def pipeline(
         enable_memory=not bool(no_memory),
         intra_run_learning=bool(intra_run_learning),
         freeze_memory_to_prior_runs=not bool(intra_run_learning),
+        wordpress_audit_profile=bool(config.get("wordpress_audit_profile", False)),
         operator_focus=op_focus_block,
         seed_report_block=seed_report_block,
         depth=resolved_depth,
@@ -5799,7 +6097,7 @@ async def pipeline(
     # A structured record of every stage's prose, tool calls and tool responses,
     # for readers that need more than the clipped console echo (the Harness2
     # proposer reads it as a rollout). Opened once; each campaign appends.
-    _transcript_writer = TranscriptWriter(transcript_out) if transcript_out else None
+    _transcript_writer = TranscriptWriter(transcript_out, run_id=run_id) if transcript_out else None
 
     failures = 0
     successes = 0
@@ -5880,6 +6178,15 @@ async def pipeline(
             pass_idx = max(1, int(group.get("pass_index", 1) or 1))
             pass_suffix = f"_pass{pass_idx}" if pass_idx > 1 else ""
             pass_resource = f"{scan_item}#pass{pass_idx}" if pass_idx > 1 else ""
+            verification_finding_id = group.get("verification_finding_id")
+            verification_finalizer = bool(group.get("verification_finalizer"))
+            if verification_manifest:
+                if verification_finalizer:
+                    pass_suffix = "_wpverify_finalize"
+                    pass_resource = f"{scan_item}#wpverify-finalize"
+                else:
+                    pass_suffix = f"_wpverify_{int(verification_finding_id)}"
+                    pass_resource = f"{scan_item}#wpverify-{int(verification_finding_id)}"
             # Started (not completed): the replan stale-filter must exclude
             # anything a sibling is ALREADY running, not just what finished.
             started_targets.add(scan_item)
@@ -5913,6 +6220,28 @@ async def pipeline(
             effective_directive = change_focus or _render_slice_scope_directive(
                 scan_item, group, jail_dir
             )
+            if verification_manifest and verification_finding_id is not None:
+                verify_sandbox_options = (config.get("sandbox") or {}).get("options") or {}
+                from core.wp_verification import build_verification_candidate_directive
+
+                effective_directive = build_verification_candidate_directive(
+                    priority=int(group.get("verification_priority") or 0),
+                    verification_finding_id=int(verification_finding_id),
+                    source_finding_id=int(group.get("verification_source_finding_id") or 0),
+                    description=str(group.get("verification_description") or ""),
+                    base_url=str(verify_sandbox_options.get("wordpress_base_url") or ""),
+                    source_execution_status=str(
+                        verification_manifest.get("source_execution_status") or "unknown"
+                    ),
+                )
+            elif verification_manifest and verification_finalizer:
+                effective_directive = (
+                    "WP-MANTIS VERIFICATION FINALIZATION\n"
+                    f"Source static run: {verification_manifest.get('source_run_id')}\n"
+                    "Review the complete dynamic evidence ledger for this verification run, "
+                    "then produce the technical conclusion and Patchstack assessment. "
+                    "Do not treat an unattempted or inconclusive candidate as disproven."
+                )
             from core.cost import fallback_attempt_count
 
             prior_fallback_attempts = fallback_attempt_count(
@@ -5931,6 +6260,8 @@ async def pipeline(
                 # object shared by every campaign; the evidence ledger is per
                 # campaign, like sandbox_executed.
                 finding_evidence={},
+                stage_incomplete_reasons={},
+                incomplete_stages=[],
                 patch_applied=None,
                 bare_sandbox_crash_seen=False,
                 node_context={},
@@ -5945,7 +6276,17 @@ async def pipeline(
                 fallback_attempt=prior_fallback_attempts + 1,
                 pre_pause_tokens=0,
                 resumed_mid_invocation=False,
-                promoted_finding_ids=None,
+                promoted_finding_ids=(
+                    {int(verification_finding_id)}
+                    if verification_finding_id is not None else None
+                ),
+                verification_finding_id=(int(verification_finding_id) if verification_finding_id is not None else None),
+                verification_source_finding_id=(
+                    int(group.get("verification_source_finding_id"))
+                    if group.get("verification_source_finding_id") is not None else None
+                ),
+                verification_finalizer=verification_finalizer,
+                defer_reporter=bool(multi_campaign_run and not verification_finalizer),
                 # What this campaign is about, when narrower than its target.
                 # Reaches every node through its instructions: the seed
                 # message below is seen by the first node only.
@@ -6127,7 +6468,11 @@ async def pipeline(
                     run_id,
                     db_path=db_path,
                     status_map=config.get("on_enter_status", {}),
-                    seed_prompt_template=config.get("seed_prompt", DEFAULT_SEED_PROMPT),
+                    seed_prompt_template=(
+                        "Verify the WP-Mantis static candidate for {filepath}. "
+                        "Run only the candidate assigned in the campaign context and report evidence."
+                        if verification_manifest else config.get("seed_prompt", DEFAULT_SEED_PROMPT)
+                    ),
                     budget_controller=budget_ctrl,
                     slice_briefing=briefing,
                     focus_directive=focus,
@@ -6208,6 +6553,9 @@ async def pipeline(
                 # costs, and averaging truncated runs in would bias every future
                 # estimate downward, making the next run plan a scan it cannot finish.
                 spend_meta: dict[str, Any] = {"failed": bool(task_failed), "depth": int(resolved_depth)}
+                spend_meta["incomplete_stages"] = list(branch_ctx.incomplete_stages)
+                if branch_ctx.incomplete_stages:
+                    spend_meta["unexamined"] = True
                 # The reasoning part of this campaign's output tokens. Unlike
                 # tokens, it is not carried over from before a --resume pause,
                 # so a resumed campaign reports this process's share only.
@@ -6248,13 +6596,15 @@ async def pipeline(
                     # Bookkeeping must never cost a scan that is finding real bugs.
                     print(f"[SPEND LEDGER WARNING] {exc}", file=sys.stderr)
                 _spend_status = (
-                    "failed"
-                    if task_failed
-                    else ("review_incomplete" if review_incomplete_terminal else "done")
+                    "incomplete" if branch_ctx.incomplete_stages else (
+                        "failed" if task_failed
+                        else ("review_incomplete" if review_incomplete_terminal else "done")
+                    )
                 )
                 _note_campaign_spend(pass_resource or scan_item, campaign_files, budget_ctrl,
                                      _spend_status,
-                                     elapsed_seconds=budget_ctrl.elapsed_seconds - spend_t0)
+                                     elapsed_seconds=budget_ctrl.elapsed_seconds - spend_t0,
+                                     incomplete_stages=branch_ctx.incomplete_stages)
 
                 # Stages that continued in a fresh context (core.graph_loader
                 # node context ceiling), by stage -- what the window cost this
@@ -6284,7 +6634,7 @@ async def pipeline(
                         for _cp in campaign_priors or ():
                             if _cp.get("id") is not None:
                                 settled_campaign_prior_ids.add(int(_cp["id"]))
-                    if earned_coverage:
+                    if earned_coverage and not verification_manifest:
                         examined_areas.append(scan_item)
                         # Member stamps live behind the SAME gate as the
                         # primary: a failed or zero-read campaign examined its
@@ -6307,6 +6657,9 @@ async def pipeline(
                             record_coverage_files(db_path, run_id, scan_item, scope_content)
                         except Exception as exc:
                             print(f"[CONTENT LEDGER WARNING] {exc}", file=sys.stderr)
+                    elif verification_manifest:
+                        # Dynamic validation is not static source coverage.
+                        pass
                     elif deleted_only_campaign:
                         # A deleted-only changed campaign verifies removed files
                         # for regression settlement, and deliberately withholds
@@ -6491,19 +6844,21 @@ async def pipeline(
                     # Its own token share spent is a pause for that campaign,
                     # resumable; a runaway guard is a failure.
                     _note_campaign_spend(
-                        scan_item, campaign_files, budget_ctrl,
+                        pass_resource or scan_item, campaign_files, budget_ctrl,
                         "paused" if be.trigger == "campaign_tokens" else "failed",
                         pause_trigger=str(be.trigger or ""),
-                        elapsed_seconds=budget_ctrl.elapsed_seconds - spend_t0)
+                        elapsed_seconds=budget_ctrl.elapsed_seconds - spend_t0,
+                        incomplete_stages=branch_ctx.incomplete_stages)
                     continue
                 # The first ceiling to trip names the pause; the ADK-raised
                 # call limit never passes through check_budget(), so it is
                 # recorded here rather than there.
                 if not run_budget.pause_trigger:
                     run_budget.pause_trigger = str(be.trigger or "budget_exceeded")
-                _note_campaign_spend(scan_item, campaign_files, budget_ctrl, "paused",
+                _note_campaign_spend(pass_resource or scan_item, campaign_files, budget_ctrl, "paused",
                                      pause_trigger=str(be.trigger or "budget_exceeded"),
-                                     elapsed_seconds=budget_ctrl.elapsed_seconds - spend_t0)
+                                     elapsed_seconds=budget_ctrl.elapsed_seconds - spend_t0,
+                                     incomplete_stages=branch_ctx.incomplete_stages)
                 # Report COVERAGE, not just budget. The banner already prints tokens,
                 # steps and elapsed time, but for a file-by-file scan the number that
                 # decides whether the result means anything is how much of the tree was
@@ -6538,8 +6893,9 @@ async def pipeline(
                     return EXIT_AUTH
                 print(f"PIPELINE CRITICAL ABORT IN TASK ({scan_item}): {e}", file=sys.stderr)
                 failures += 1
-                _note_campaign_spend(scan_item, campaign_files, budget_ctrl, "failed",
-                                     elapsed_seconds=budget_ctrl.elapsed_seconds - spend_t0)
+                _note_campaign_spend(pass_resource or scan_item, campaign_files, budget_ctrl, "failed",
+                                     elapsed_seconds=budget_ctrl.elapsed_seconds - spend_t0,
+                                     incomplete_stages=branch_ctx.incomplete_stages)
             finally:
                 await sandbox.aclose()
         return None
@@ -6596,6 +6952,9 @@ async def pipeline(
             await r.close()
         if _transcript_writer is not None:
             _transcript_writer.close()
+            if _transcript_writer.write_error:
+                print(f"[TRANSCRIPT WARNING] {_transcript_writer.write_error}", file=sys.stderr)
+                _SPEND_REPORT["report_export"]["transcript_error"] = _transcript_writer.write_error
     # A worker that stopped the run returns its exit code (EXIT_AUTH for a
     # credential failure, 1 for the sequential loop's abort); the run
     # returns the first one, before any post-loop reporting. Checking for 1
@@ -6644,25 +7003,6 @@ async def pipeline(
                 )
         except Exception as exc:
             print(f"[CONSOLIDATION WARNING] {exc}", file=sys.stderr)
-
-    try:
-        from core.report_export import export_run_artifacts
-
-        exported = export_run_artifacts(
-            db_path,
-            run_id,
-            str(target_path),
-            transcript_path=transcript_out,
-        )
-        print(
-            "\n📝 Deterministic run report: "
-            f"{exported.get('sidecar_report') or exported.get('report_artifact')}"
-        )
-        for artifact_name, artifact_path in exported.items():
-            if artifact_name.startswith("sidecar_") and artifact_name != "sidecar_report":
-                print(f"📄 {artifact_name.removeprefix('sidecar_')}: {artifact_path}")
-    except Exception as exc:
-        print(f"[REPORT EXPORT WARNING] {exc}", file=sys.stderr)
 
     findings = read_findings(db_path, run_id=run_id)
     scores = read_risk_scores(db_path, run_id=run_id)
@@ -6753,6 +7093,22 @@ async def pipeline(
         except Exception:
             pass
 
+    _SPEND_REPORT["execution_status"] = (
+        "paused" if paused else ("failed" if failures or total_review_incomplete else "completed")
+    )
+    _export_run_report(
+        db_path, run_id, str(target_path), transcript_out, _transcript_writer,
+        include_wp_verification_manifest=bool(config.get("wordpress_audit_profile") and not verification_manifest),
+    )
+    completion = _SPEND_REPORT.get("completion", {})
+    if completion:
+        coverage = completion["coverage"]
+        review = completion["finding_review"]
+        print(
+            f"\n程序执行为 {completion['execution_status']}，审计完成状态为 {completion['audit_status']}。"
+            f"已记录覆盖为 {coverage['status']}（{coverage['reviewed_count']}/{coverage['unit_count']}），"
+            f"待审查候选有 {review['pending_count']} 条，未知候选状态有 {review['unknown_status_count']} 条。"
+        )
     unique_active_count = _count_unique_active_findings(active_findings)
     print(f"\n📊 Summary: {unique_active_count} active / {len(findings)} total vulnerability finding(s) recorded.")
     if fallback_reported_ids:
@@ -6771,7 +7127,7 @@ async def pipeline(
             if fid_val is not None and int(fid_val) in fallback_reported_ids:
                 mark = " (unreviewed: reviewer fallback)"
             else:
-                mark = " (suppressed at review)"
+                mark = " (awaiting review)"
         elif st_key in ("false_positive", "non_viable", "sample_or_test"):
             mark = f" [{st}]"
         else:
@@ -6889,7 +7245,8 @@ async def pipeline(
         sarif_run_props: dict[str, Any] = {
             "run_id": run_id,
             "scan_mode": scan_mode,
-            "partial": bool(paused),
+            "partial": bool(paused or failures or total_review_incomplete or completion.get("audit_status") == "partial"),
+            "completion": completion,
             "untriaged_omitted": untriaged_count,
             "reviewer_fallback_count": int(fallback_summary.get("total_fallback_rows", 0) or 0),
             "review_incomplete_campaigns": total_review_incomplete,
@@ -6946,6 +7303,10 @@ async def pipeline(
         pass
     if len(findings) == 0:
         print(f"\nℹ️ Pipeline Execution Completed: No vulnerability findings recorded.")
+        return 0
+    elif any(is_untriaged(f.get("status")) for f in findings):
+        pending = sum(is_untriaged(f.get("status")) for f in findings)
+        print(f"\nℹ️ Pipeline execution ended with {pending} candidate(s) awaiting review.")
         return 0
     elif unique_active_count == 0:
         print(f"\nℹ️ Pipeline Execution Completed: No active vulnerability findings recorded ({len(findings)} suppressed/merged).")

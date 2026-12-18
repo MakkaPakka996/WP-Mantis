@@ -1,0 +1,506 @@
+"""Two-run handoff from WordPress static findings to isolated verification.
+
+The manifest is a pointer to findings in the knowledge database, not an
+instruction file. Verification re-reads each finding from the source run and
+copies it into a new run before any agent receives it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+MANIFEST_SCHEMA = "wp-mantis-verification-candidates/v1"
+_SKIP_DIRS = {".git", ".hg", ".svn"}
+
+
+class VerificationManifestError(ValueError):
+    """A static-to-dynamic handoff is invalid or no longer matches its source."""
+
+
+def require_readonly_runtime_target(snapshot: dict[str, Any]) -> None:
+    """Fail closed unless the plugin tree is on a read-only runtime mount."""
+    if not isinstance(snapshot, dict) or snapshot.get("read_only") is not True:
+        mount = snapshot.get("mount_point") if isinstance(snapshot, dict) else None
+        options = snapshot.get("mount_options") if isinstance(snapshot, dict) else None
+        raise VerificationManifestError(
+            "容器内插件目录必须位于只读挂载；拒绝在可写源码目录执行动态验证。"
+            f" mount={mount or 'unknown'}, options={options or 'unknown'}"
+        )
+
+
+def build_verification_candidate_directive(
+    *,
+    priority: int,
+    verification_finding_id: int,
+    source_finding_id: int,
+    description: str,
+    base_url: str = "",
+    source_execution_status: str = "completed",
+) -> str:
+    """Build the per-candidate instruction, including the reachable WP URL."""
+    lines = [
+        "WP-MANTIS DYNAMIC VERIFICATION TASK",
+        f"Priority: {int(priority)}",
+        f"Verification-run finding ID: #{int(verification_finding_id)}",
+        f"Source static-run finding ID: #{int(source_finding_id)}",
+    ]
+    if str(source_execution_status or "completed").lower() != "completed":
+        lines.append(
+            "The source static run was partial. Validate this listed candidate only. "
+            "Do not infer that unlisted entrypoints or coverage units were audited."
+        )
+    normalized_url = str(base_url or "").strip().rstrip("/")
+    if normalized_url:
+        parsed = urlparse(normalized_url)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or any(ord(char) < 0x20 for char in normalized_url)
+        ):
+            raise ValueError("wordpress_base_url must be a valid http(s) URL without control characters")
+        lines.append(
+            f"WordPress test instance base URL: {normalized_url}. "
+            "This URL is reachable from inside the configured verification container."
+        )
+    lines.extend([
+        "The static finding is a hypothesis to test, not proof of exploitability. "
+        "Use only the exact verification-run finding ID for the evidence tool. "
+        "Do not edit the audited source. A clean reset is required before each test. "
+        "When the read-only WordPress runtime oracle MU-plugin is enabled in the container, "
+        "include the `X-Mantis-Nonce: $MANTIS_SENTINEL_NONCE` header on HTTP verification "
+        "requests so runtime hook telemetry can be correlated fail-closed.",
+        str(description or ""),
+    ])
+    return "\n".join(line for line in lines if line)
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def fingerprint_source_tree(root: str | os.PathLike[str]) -> dict[str, Any]:
+    """Hash every regular file under root, without following symlinks."""
+    root_path = Path(root).resolve(strict=True)
+    if not root_path.is_dir():
+        raise VerificationManifestError(f"目标必须是源码目录：{root_path}")
+    rows: list[dict[str, Any]] = []
+    ignored_symlinks: list[str] = []
+    for current, dirs, files in os.walk(root_path, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
+        base = Path(current)
+        for name in sorted(files):
+            path = base / name
+            rel = path.relative_to(root_path).as_posix()
+            if path.is_symlink():
+                ignored_symlinks.append(rel)
+                continue
+            try:
+                if not path.is_file():
+                    continue
+                digest = hashlib.sha256()
+                size = 0
+                with path.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                        size += len(chunk)
+                rows.append({"path": rel, "sha256": digest.hexdigest(), "size": size})
+            except OSError as exc:
+                raise VerificationManifestError(f"无法固定源码文件 {rel}: {exc}") from exc
+    rows.sort(key=lambda row: row["path"])
+    digest = hashlib.sha256(_canonical_json(rows)).hexdigest()
+    commit = ""
+    dirty = None
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(root_path), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        dirty = bool(subprocess.run(
+            ["git", "-C", str(root_path), "status", "--porcelain"],
+            check=True, capture_output=True, text=True, timeout=5,
+        ).stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {
+        "algorithm": "sha256-tree-v1",
+        "sha256": digest,
+        "file_count": len(rows),
+        "files": rows,
+        "ignored_symlinks": ignored_symlinks,
+        "git_commit": commit,
+        "git_dirty": dirty,
+    }
+
+
+def _candidate_priority(row: dict[str, Any]) -> tuple[int, int, int]:
+    title = str(row.get("title") or "").lower()
+    cwe = str(row.get("cwe") or "").lower()
+    terms = (title + " " + cwe).replace("-", " ")
+    if any(term in terms for term in ("rce", "code execution", "arbitrary file upload", "sql injection", "sqli", "deserialization", "lfi", "file inclusion")):
+        class_rank = 0
+    elif any(term in terms for term in ("xss", "cross site scripting", "ssrf", "file download", "privilege escalation")):
+        class_rank = 1
+    else:
+        class_rank = 2
+    severity = {"critical": 0, "high": 1, "medium": 2, "low": 3}.get(
+        str(row.get("severity") or "").lower(), 4
+    )
+    return class_rank, severity, int(row.get("id") or 0)
+
+
+def build_candidate_manifest(db_path: str, run_id: str, target_root: str, execution_status: str) -> dict[str, Any]:
+    from core.database import read_findings
+
+    root = str(Path(target_root).resolve(strict=True))
+    source = fingerprint_source_tree(root)
+    rows = read_findings(db_path, run_id=run_id)
+    eligible = [
+        row for row in rows
+        if str(row.get("status") or "").lower() in {"static_confirmed", "viable"}
+    ]
+    eligible.sort(key=_candidate_priority)
+    deduped_rows: list[dict[str, Any]] = []
+    seen_exact: dict[tuple[Any, ...], int] = {}
+    dedup_groups: dict[int, list[int]] = {}
+    dedup_count = 0
+    for row in eligible:
+        canonical_fp = str(row.get("filepath") or "").strip().lower()
+        cwe_norm = str(row.get("cwe") or "").strip().upper()
+        lines_tuple = tuple(
+            sorted(
+                int(x)
+                for x in (row.get("line_numbers") or [])
+                if isinstance(x, int) and not isinstance(x, bool)
+            )
+        )
+        sig_norm = str(row.get("signature") or "").strip().lower()
+        title_norm = str(row.get("title") or "").strip().lower()
+        dedup_key: tuple[Any, ...] | None = None
+        if canonical_fp:
+            if sig_norm and lines_tuple:
+                dedup_key = ("sig_lines", canonical_fp, cwe_norm, lines_tuple, sig_norm)
+            elif sig_norm and cwe_norm:
+                dedup_key = ("sig", canonical_fp, cwe_norm, sig_norm)
+            elif title_norm and lines_tuple:
+                dedup_key = ("title_lines", canonical_fp, cwe_norm, lines_tuple, title_norm)
+        if dedup_key is not None and dedup_key in seen_exact:
+            rep_idx = seen_exact[dedup_key]
+            dedup_groups.setdefault(rep_idx, []).append(int(row["id"]))
+            dedup_count += 1
+            continue
+        idx = len(deduped_rows)
+        if dedup_key is not None:
+            seen_exact[dedup_key] = idx
+        deduped_rows.append(row)
+
+    candidates = []
+    for rank, row in enumerate(deduped_rows, 1):
+        entry: dict[str, Any] = {
+            "priority": rank,
+            "priority_class": _candidate_priority(row)[0],
+            "source_finding_id": int(row["id"]),
+            "title": str(row.get("title") or ""),
+            "severity": str(row.get("severity") or "UNKNOWN"),
+            "filepath": str(row.get("filepath") or ""),
+            "line_numbers": row.get("line_numbers") or [],
+            "cwe": str(row.get("cwe") or ""),
+            "entrypoint_ids": row.get("entrypoint_ids") or [],
+            "status": str(row.get("status") or ""),
+        }
+        dup_ids = dedup_groups.get(rank - 1)
+        if dup_ids:
+            entry["deduplicated_source_ids"] = dup_ids
+        candidates.append(entry)
+    manifest: dict[str, Any] = {
+        "schema": MANIFEST_SCHEMA,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source_run_id": str(run_id),
+        "source_execution_status": str(execution_status or "unknown"),
+        "source_scope_status": (
+            "complete" if str(execution_status or "unknown").lower() == "completed" else "partial"
+        ),
+        "target_root": root,
+        "source_snapshot": source,
+        "deduplicated_count": dedup_count,
+        "candidates": candidates,
+    }
+    manifest["manifest_sha256"] = hashlib.sha256(_canonical_json(manifest)).hexdigest()
+    return manifest
+
+
+def manifest_output_path(transcript_path: str, db_path: str, run_id: str) -> Path:
+    if transcript_path:
+        return Path(transcript_path).expanduser().resolve().with_name("verification-candidates.json")
+    db_parent = Path(db_path).expanduser().resolve().parent
+    return db_parent / f"verification-candidates-{run_id}.json"
+
+
+def write_candidate_manifest(
+    db_path: str, run_id: str, target_root: str, transcript_path: str, execution_status: str
+) -> tuple[dict[str, Any], str]:
+    from core.database import record_artifact
+
+    manifest = build_candidate_manifest(db_path, run_id, target_root, execution_status)
+    destination = manifest_output_path(transcript_path, db_path, run_id)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    fd, temp_name = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp", dir=str(destination.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, destination)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+    record_artifact(
+        db_path, run_id, "wp_verification_candidates", "workspace/kb/wordpress/verification-candidates.json",
+        payload, metadata={"generated_by": "deterministic_export", "target": str(Path(target_root).resolve())},
+    )
+    return manifest, str(destination)
+
+
+def load_and_validate_manifest(path: str, target_root: str) -> dict[str, Any]:
+    try:
+        raw = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise VerificationManifestError(f"无法读取候选清单 {path}: {exc}") from exc
+    if not isinstance(raw, dict) or raw.get("schema") != MANIFEST_SCHEMA:
+        raise VerificationManifestError("候选清单 schema 缺失或版本不受支持。")
+    claimed = str(raw.get("manifest_sha256") or "")
+    unsigned = dict(raw)
+    unsigned.pop("manifest_sha256", None)
+    actual = hashlib.sha256(_canonical_json(unsigned)).hexdigest()
+    if not claimed or not hmac.compare_digest(claimed, actual):
+        raise VerificationManifestError("候选清单完整性校验失败。")
+    expected_root = str(Path(target_root).resolve(strict=True))
+    if expected_root != str(raw.get("target_root") or ""):
+        raise VerificationManifestError(
+            f"源码目录与静态运行不一致：清单固定为 {raw.get('target_root')}，当前为 {expected_root}。"
+        )
+    source_status = str(raw.get("source_execution_status") or "unknown").lower()
+    if source_status not in {"completed", "failed", "paused"}:
+        raise VerificationManifestError(
+            "静态运行状态无效，动态验证只接受 completed、failed 或 paused 的候选清单。"
+        )
+    snapshot = raw.get("source_snapshot") or {}
+    current = fingerprint_source_tree(expected_root)
+    if snapshot.get("algorithm") != current.get("algorithm") or snapshot.get("sha256") != current.get("sha256"):
+        raise VerificationManifestError("源码快照已变化；请重新运行静态审计生成新清单。")
+    candidates = raw.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise VerificationManifestError("静态报告没有可供动态验证的 static_confirmed 候选。")
+    ids = [item.get("source_finding_id") for item in candidates if isinstance(item, dict)]
+    if len(ids) != len(candidates) or any(not isinstance(fid, int) or fid <= 0 for fid in ids) or len(set(ids)) != len(ids):
+        raise VerificationManifestError("候选清单中的 finding ID 无效或重复。")
+    return raw
+
+
+def _resolve_finding_file(target_root: str, row: dict[str, Any]) -> str:
+    root = Path(target_root).resolve(strict=True)
+    raw = Path(str(row.get("filepath") or ""))
+    path = raw if raw.is_absolute() else root / raw
+    resolved = path.resolve(strict=True)
+    if root != resolved and root not in resolved.parents:
+        raise VerificationManifestError(f"finding 路径超出固定源码目录：{row.get('filepath')}")
+    if not resolved.is_file():
+        raise VerificationManifestError(f"finding 对应源码文件不存在：{resolved}")
+    return str(resolved)
+
+
+def resolve_verification_source_db(
+    db_path: str,
+    manifest_path: str,
+    manifest: dict[str, Any],
+    explicit_source_db: str = "",
+) -> str:
+    """Resolve the static-run SQLite DB for ``--verify-manifest``.
+
+    Precedence:
+    1. Explicit ``--verification-source-db``.
+    2. Current ``db_path`` if it already contains ``source_run_id`` findings.
+    3. Sibling ``knowledge.db`` next to ``manifest_path`` if it contains ``source_run_id`` findings.
+    4. Fallback to ``db_path`` (so callers get the standard error message).
+    """
+    if str(explicit_source_db or "").strip():
+        return str(explicit_source_db).strip()
+    from core.database import read_findings
+
+    source_run = str(manifest.get("source_run_id") or "")
+    if source_run and db_path and Path(db_path).expanduser().is_file():
+        try:
+            if read_findings(db_path, run_id=source_run):
+                return db_path
+        except Exception:
+            pass
+    if source_run and manifest_path:
+        try:
+            sibling = Path(manifest_path).expanduser().resolve().with_name("knowledge.db")
+            if sibling.is_file() and read_findings(str(sibling), run_id=source_run):
+                return str(sibling)
+        except Exception:
+            pass
+    return db_path
+
+
+def clone_manifest_findings(
+    db_path: str,
+    manifest: dict[str, Any],
+    verification_run_id: str,
+    *,
+    source_db_path: str | None = None,
+) -> list[dict[str, Any]]:
+    """Rehydrate static candidates into an independent verification run.
+
+    ``db_path`` is the destination database for the dynamic run.  Older callers
+    kept the static and dynamic rows in one database, so the source database
+    defaults to that destination for backwards compatibility.  A separate
+    ``source_db_path`` lets ``--verify-manifest`` keep the two runs isolated.
+    """
+    from core.database import read_findings, record_artifact, write_findings
+
+    source_run = str(manifest["source_run_id"])
+    source_db = source_db_path or db_path
+    source_rows = {
+        int(row["id"]): row
+        for row in read_findings(source_db, run_id=source_run)
+        if row.get("id") is not None
+    }
+    if not source_rows:
+        raise VerificationManifestError(
+            f"在数据库 '{source_db}' 中未找到静态运行 {source_run} 的 finding 记录；"
+            "请确认与清单同目录存在静态运行的 knowledge.db，或显式传入 --verification-source-db <静态 knowledge.db>。"
+        )
+    result: list[dict[str, Any]] = []
+    for item in manifest["candidates"]:
+        source_id = int(item["source_finding_id"])
+        row = source_rows.get(source_id)
+        if not row or str(row.get("status") or "").lower() not in {"static_confirmed", "viable"}:
+            raise VerificationManifestError(f"静态 finding #{source_id} 不存在或已不再是可验证状态。")
+        filepath = _resolve_finding_file(manifest["target_root"], row)
+        rel_filepath = Path(filepath).relative_to(Path(manifest["target_root"]).resolve()).as_posix()
+        clone = dict(row)
+        clone.pop("id", None)
+        clone["filepath"] = rel_filepath
+        clone["status"] = "static_confirmed"
+        clone["repro_status"] = "not_attempted"
+        clone["repro_output"] = ""
+        clone["repro_file_path"] = ""
+        clone["run_command"] = ""
+        clone["patch_status"] = "VERIFICATION_INCOMPLETE"
+        clone["patch_diff"] = ""
+        clone["entrypoint_ids"] = row.get("entrypoint_ids") or []
+        clone["history_lead_ids"] = row.get("history_lead_ids") or []
+        clone["reasoning"] = (
+            f"Source static run {source_run}, finding #{source_id}; "
+            "this verification row is a separate copy linked by the run mapping artifact."
+        )
+        write_findings(db_path, manifest["target_root"], [clone], run_id=verification_run_id, status="static_confirmed")
+        candidates = read_findings(db_path, run_id=verification_run_id, filepath=rel_filepath)
+        match = next((candidate for candidate in reversed(candidates)
+                      if candidate.get("title") == row.get("title")
+                      and (candidate.get("line_numbers") or []) == (row.get("line_numbers") or [])), None)
+        if not match:
+            raise VerificationManifestError(f"无法为静态 finding #{source_id} 建立独立验证记录。")
+        result.append({
+            **item,
+            "source_finding_id": source_id,
+            "verification_finding_id": int(match["id"]),
+            "filepath": filepath,
+            "description": str(row.get("description") or ""),
+        })
+    mapping = {
+        "schema": "wp-mantis-verification-map/v1",
+        "source_run_id": source_run,
+        "verification_run_id": verification_run_id,
+        "findings": [
+            {"source_finding_id": row["source_finding_id"], "verification_finding_id": row["verification_finding_id"]}
+            for row in result
+        ],
+    }
+    record_artifact(db_path, verification_run_id, "wp_verification_map", "workspace/kb/wordpress/source-finding-map.json",
+                    json.dumps(mapping, ensure_ascii=False, indent=2), metadata={"generated_by": "verification_harness"})
+    return result
+
+
+def apply_verification_graph(raw_workflow: dict[str, Any]) -> dict[str, Any]:
+    """Return the dedicated verify-only graph, never the static discovery graph."""
+    from copy import deepcopy
+
+    workflow = deepcopy(raw_workflow)
+    workflow["nodes"] = [
+        {
+            "id": "wp_verification_dispatcher",
+            "type": "classifier",
+            "routes": ["candidate", "finalize"],
+        },
+        {
+            "id": "reproducer",
+            "type": "agent",
+            "skill": "wordpress-reproducer",
+            "on_enter_status": "static_confirmed",
+            "output_key": "verdict",
+            "output_schema": "ReproVerdict",
+            "tools": [
+                "run_sandbox_with_evidence", "get_findings", "get_evidence_ledger",
+                "get_threat_model", "read_file", "list_files", "get_function_boundary",
+                "find_symbol", "find_callers", "find_callees",
+                "get_wordpress_entrypoints",
+            ],
+        },
+        {"id": "repro_classifier", "type": "classifier", "routes": ["success"]},
+        {
+            "id": "chainer", "type": "agent", "skill": "wordpress-chainer",
+            "tools": ["read_file", "get_findings", "get_evidence_ledger",
+                      "get_wordpress_entrypoints", "get_threat_model", "record_exploit_chain"],
+        },
+        {
+            "id": "calibrator", "type": "agent", "skill": "wordpress-calibrator",
+            "output_schema": "FindingCalibration",
+            "tools": ["score_risk", "calibrate_finding", "get_findings", "get_evidence_ledger",
+                      "get_wordpress_entrypoints", "get_threat_model", "read_file", "write_file"],
+        },
+        {
+            "id": "wp_patchstack_focus", "type": "agent", "skill": "wordpress-patchstack-focus",
+            "tools": ["get_findings", "get_evidence_ledger", "record_wordpress_policy_decisions"],
+        },
+        {
+            "id": "wp_patchstack_triage", "type": "agent", "skill": "wordpress-patchstack-triage",
+            "tools": ["read_file", "get_findings", "get_evidence_ledger", "get_plan",
+                      "get_threat_model", "get_wordpress_policy_decisions"],
+        },
+        {
+            "id": "reporter", "type": "agent", "skill": "wordpress-reporter",
+            "tools": ["read_file", "get_findings", "get_evidence_ledger", "get_plan",
+                      "get_threat_model", "get_summary", "generate_report", "get_wordpress_entrypoints",
+                      "get_wordpress_path_candidates", "get_wordpress_audit_coverage",
+                      "get_wordpress_policy_decisions"],
+        },
+    ]
+    workflow["edges"] = [
+        {"from": "START", "to": "wp_verification_dispatcher"},
+        {"from": "wp_verification_dispatcher", "to": "reproducer", "on": "candidate"},
+        {"from": "wp_verification_dispatcher", "to": "wp_patchstack_focus", "on": "finalize"},
+        {"from": "wp_verification_dispatcher", "to": "reporter", "on": "__DEFAULT__"},
+        {"from": "reproducer", "to": "repro_classifier"},
+        {"from": "repro_classifier", "to": "chainer", "on": "success"},
+        {"from": "repro_classifier", "to": "calibrator", "on": "__DEFAULT__"},
+        {"from": "chainer", "to": "calibrator"},
+        {"from": "calibrator", "to": "reporter"},
+        {"from": "wp_patchstack_focus", "to": "wp_patchstack_triage"},
+        {"from": "wp_patchstack_triage", "to": "reporter"},
+    ]
+    return workflow
+

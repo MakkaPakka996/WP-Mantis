@@ -513,6 +513,7 @@ except ImportError:  # pragma: no cover - minimal stdlib-only test environments
 from core.transcript import (  # noqa: E402
     TRANSCRIPT_PAYLOAD_LIMIT,
     TRANSCRIPT_TEXT_LIMIT,
+    TranscriptPayloadStore,
     clip as _clip,
     event_transcript_rows,
 )
@@ -894,6 +895,7 @@ async def eval_researcher(
                 raise RuntimeError(f"file selector '{files}' chose no files under {app_dir}")
         telemetry = ToolTelemetry()
         transcript: List[Dict[str, Any]] = []
+        payload_store = TranscriptPayloadStore(transcript_path) if transcript_path is not None else None
         session_service = InMemorySessionService()
         started = time.time()
 
@@ -1028,7 +1030,7 @@ async def eval_researcher(
                             pseudo_calls = pseudo_calls or event_has_pseudo_tool_call(event)
                             telemetry.observe(event, tokens)
                             if transcript_path is not None:
-                                rows = event_transcript_rows(event)
+                                rows = event_transcript_rows(event, full_text_sink=payload_store.save if payload_store else None)
                                 if rel:
                                     for row in rows:
                                         row["campaign"] = rel
@@ -1114,6 +1116,8 @@ async def eval_researcher(
                     encoding="utf-8",
                 )
                 result["transcript_path"] = str(transcript_path)
+                if payload_store is not None and payload_store.error:
+                    run_errors.append(f"transcript payload write failed: {payload_store.error}")
             except OSError as exc:
                 run_errors.append(f"transcript write failed: {exc}")
         graded = not run_errors

@@ -770,6 +770,17 @@ class TestSuccessOnlyCoverageStamps(unittest.TestCase):
                          "dynamic_confirmed was stamped without any "
                          "reached-sink evidence (INV-1 violation).")
 
+    def test_incomplete_stage_continuation_does_not_stamp_status(self):
+        """A harness continuation after a malformed model turn is not success."""
+        _seed_finding(self.db, "app.py", run_id="r_p4")
+        self._set_ctx()
+        ctx = current_run_context.get()
+        ctx.stage_incomplete_reasons["reproducer"] = ["malformed tool call"]
+        cb = gl._make_completion_stamp_callback("reproducer", "static_confirmed")
+
+        self.assertIsNone(cb(callback_context=object()))
+        self.assertEqual(_status_of(self.db, "app.py"), "reported")
+
     def test_dynamic_status_with_sandbox_executed_stamps(self):
         """Positive control for the INV-1 gate."""
         _seed_finding(self.db, "app.py", run_id="r_p4")

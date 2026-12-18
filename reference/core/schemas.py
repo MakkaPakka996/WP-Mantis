@@ -137,6 +137,14 @@ class FindingSchema(BaseModel):
     model_config = ConfigDict(extra="allow")
     id: Optional[str] = Field(default="", description="Unique identifier matching the filename.")
     title: Optional[str] = Field(default="", description="A concise summary of the vulnerability. For exploit chains, must explicitly cont")
+    history_lead_ids: Optional[List[str]] = Field(
+        default_factory=list,
+        description="WP-Mantis historical-diff lead IDs that directly informed this finding; history alone is not vulnerability evidence.",
+    )
+    entrypoint_ids: Optional[List[str]] = Field(
+        default_factory=list,
+        description="WP-Mantis entrypoint IDs through which this finding is reachable.",
+    )
     description: Optional[str] = Field(default="", description="Detailed explanation of the flaw and its mechanism.")
     code_paths: Optional[List[str]] = Field(default_factory=list, description="Exact locations of the flaw (e.g., 'src/auth.c:145'). For exploit chains, the un")
     impact: Optional[str] = Field(default="", description="The potential consequence of the vulnerability.")
@@ -288,6 +296,14 @@ class InvestigationTargetSchema(BaseModel):
     focus_areas: Optional[List[str]] = Field(default_factory=list, description='Security focus areas')
     kb_references: Optional[List[str]] = Field(default_factory=list, description='KB documentation files')
     question: Optional[str] = Field(default='', description='Prompting question for researcher')
+    history_lead_ids: Optional[List[str]] = Field(
+        default_factory=list,
+        description='Historical diff lead IDs this investigation explicitly follows up.',
+    )
+    entrypoint_ids: Optional[List[str]] = Field(
+        default_factory=list,
+        description='WP-Mantis entrypoint IDs covered by this investigation.',
+    )
 
 class PlanSchema(BaseModel):
     """Strategic campaign plan (from schema.json #/$defs/plan)."""
@@ -313,11 +329,203 @@ class ReportedFindingInput(BaseModel):
         description="Concrete code-level fix recommendation",
     )
     prior_finding_id: Optional[int] = Field(default=None, description="Optional prior finding ID for regression linking")
+    history_lead_ids: Optional[List[str]] = Field(
+        default_factory=list,
+        description="Historical-diff lead IDs directly relevant to this finding, if any.",
+    )
+    entrypoint_ids: Optional[List[str]] = Field(
+        default_factory=list,
+        description="WP-Mantis entrypoint IDs that expose this finding.",
+    )
 
-    @field_validator("severity", mode="before")
+
+class WordPressEntrypointInput(BaseModel):
+    """One source-cited WordPress plugin entrypoint in the WP audit surface."""
+
+    model_config = ConfigDict(extra="forbid")
+    entrypoint_type: Literal[
+        "ajax", "rest", "admin_post", "shortcode", "block", "webhook", "cron",
+        "wp_cli", "upload_import", "settings", "frontend", "lifecycle", "other",
+    ]
+    trigger: str = Field(min_length=1, max_length=2000)
+    callback: str = Field(min_length=1, max_length=1000)
+    source_refs: List[str] = Field(min_length=1, max_length=30)
+    methods: List[str] = Field(default_factory=list, max_length=12)
+    authentication: Literal["public", "authenticated", "conditional", "unknown"] = "unknown"
+    minimum_role: str = Field(default="unknown", max_length=500)
+    capability_check: Literal["present", "missing", "conditional", "unknown", "not_applicable"] = "unknown"
+    nonce_check: Literal["present", "missing", "conditional", "unknown", "not_applicable"] = "unknown"
+    object_scope: Literal["enforced", "missing", "conditional", "unknown", "not_applicable"] = "unknown"
+    input_sources: List[str] = Field(default_factory=list, max_length=50)
+    sinks: List[str] = Field(default_factory=list, max_length=50)
+    runtime_test_hint: str = Field(default="", max_length=4000)
+    limitations: List[str] = Field(default_factory=list, max_length=30)
+
+    @field_validator("authentication", mode="before")
     @classmethod
-    def _norm_sev(cls, v: Any) -> Any:
-        return v.strip().upper() if isinstance(v, str) else v
+    def normalize_authentication_unknowns(cls, value: Any) -> Any:
+        # Lifecycle hooks and similar non-HTTP surfaces have no meaningful
+        # authentication value. Keep those explicit but fail closed as unknown.
+        if value is None or str(value).strip().lower() in {"", "not_applicable", "n/a"}:
+            return "unknown"
+        return value
+
+
+class WordPressEntrypointMatrixInput(BaseModel):
+    """Agent-discovered entrypoints, validated before they enter the run ledger."""
+
+    model_config = ConfigDict(extra="forbid")
+    plugin_name: str = Field(default="", max_length=300)
+    plugin_version: str = Field(default="", max_length=100)
+    entrypoints: List[WordPressEntrypointInput] = Field(default_factory=list, max_length=1000)
+    completeness_notes: List[str] = Field(default_factory=list, max_length=100)
+    unexamined_surfaces: List[str] = Field(default_factory=list, max_length=100)
+
+
+class WordPressHistoryAssessmentInput(BaseModel):
+    """Agent interpretation of one provenance-checked WordPress release diff."""
+
+    model_config = ConfigDict(extra="forbid")
+    advisory_ids: List[str] = Field(min_length=1, max_length=20)
+    from_version: str = Field(min_length=1, max_length=64)
+    to_version: str = Field(min_length=1, max_length=64)
+    changed_paths: List[str] = Field(default_factory=list, max_length=100)
+    security_relevance: Literal[
+        "security_relevant", "possibly_relevant", "not_security_relevant", "unknown"
+    ]
+    historical_change_summary: str = Field(default="", max_length=4000)
+    current_code_relation: Literal[
+        "resembles_to_release", "resembles_from_release", "partial_or_diverged", "unknown", "not_comparable"
+    ] = "unknown"
+    current_source_refs: List[str] = Field(default_factory=list, max_length=50)
+    audit_question: str = Field(default="", max_length=2000)
+    limitations: List[str] = Field(default_factory=list, max_length=30)
+
+
+class WordPressHistoryReviewInput(BaseModel):
+    """Structured, campaign-scoped review of historical release-diff leads."""
+
+    model_config = ConfigDict(extra="forbid")
+    plugin_slug: str = Field(min_length=1, max_length=100)
+    local_version: str = Field(default="", max_length=64)
+    assessments: List[WordPressHistoryAssessmentInput] = Field(default_factory=list, max_length=5)
+    limitations: List[str] = Field(default_factory=list, max_length=50)
+
+
+class WordPressPolicyCandidateInput(BaseModel):
+    """Evidence supplied to the post-audit Patchstack reportability assessment."""
+
+    model_config = ConfigDict(extra="forbid")
+    finding_id: int = Field(ge=1)
+    vulnerability_class: Literal[
+        "rce_code_execution", "arbitrary_upload", "arbitrary_delete",
+        "arbitrary_download", "privilege_escalation", "sqli",
+        "insecure_deserialization", "php_object_injection", "lfi_rfi", "xss", "ssrf",
+        "shortcode_execution", "arbitrary_settings_change", "bac_idor",
+        "csrf", "race_condition", "dos", "business_logic", "open_redirect",
+        "clickjacking", "css_html_injection", "full_path_disclosure",
+        "rate_limit_missing", "captcha_bypass", "ip_spoofing",
+        "low_privilege_registration", "csv_injection", "expected_functionality",
+        "pii_disclosure", "coupon_promo", "other",
+    ] = "other"
+    attacker_role: Literal[
+        "unauthenticated", "subscriber", "customer", "custom_role",
+        "contributor", "contributor_or_higher", "editor_or_higher", "administrator", "unknown",
+    ] = "unknown"
+    custom_role_equivalence: Literal["yes", "no", "unknown", "not_applicable"] = "unknown"
+    custom_role_origin: Literal["plugin_default", "admin_granted", "unknown", "not_applicable"] = "not_applicable"
+    mvd_program_covered: Literal["yes", "no", "unknown"] = "unknown"
+    mvd_program_status_source_ref: str = Field(
+        default="",
+        max_length=500,
+        description="Official Patchstack plugin/VDP page that supports the current mVDP yes/no status; do not use a historical vulnerability detail page as submission-time proof.",
+    )
+    prerequisite_access: Literal[
+        "public", "attacker_controlled", "low_cost_discoverable",
+        "private_victim_data", "secret_or_token", "internal_non_discoverable_id",
+        "unknown", "not_applicable",
+    ] = "unknown"
+    confidentiality_impact: Literal["none", "low", "moderate", "high", "unknown"] = "unknown"
+    integrity_impact: Literal["none", "low", "moderate", "high", "unknown"] = "unknown"
+    availability_impact: Literal["none", "low", "moderate", "high", "unknown"] = "unknown"
+    security_assets: List[Literal[
+        "site_control", "plugin_theme_code", "administrator_account",
+        "credentials_or_tokens", "payment_or_store_credit", "paid_order",
+        "sensitive_document", "sensitive_customer_records", "service_availability",
+        "password_hashes", "backup_or_sql_files", "ordinary_pii", "public_coupon", "other",
+    ]] = Field(default_factory=list, max_length=20)
+    ordinary_pii_only: Literal["yes", "no", "unknown"] = "unknown"
+    coupon_asset: Literal[
+        "none", "public_active_coupon", "one_time_account_bound",
+        "gift_card_or_store_credit", "private_invitation", "coupon_rule_control", "unknown",
+    ] = "none"
+    full_control_of_file_path: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    full_control_of_file_extension: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    xss_evidence_type: Literal["stored", "reflected", "dom", "unknown"] = Field(
+        default="unknown",
+        description=(
+            "Observed XSS path: stored means attacker input persists before rendering; "
+            "reflected means request data is returned in the response; dom means a "
+            "client-side source reaches an executable DOM sink; unknown means unproven. "
+            "Cite the source and sink. Unknown must remain needs_review."
+        ),
+    )
+    xss_nonce_involved: Literal["yes", "no", "unknown"] = Field(
+        default="unknown",
+        description=(
+            "Whether a WordPress nonce causally participates in the reflected XSS path "
+            "(required by or included in the payload/data flow), not merely present nearby "
+            "or used as a separate guard for a stored-XSS write."
+        ),
+    )
+    xss_executes_on_page_open: Literal["yes", "no", "unknown", "not_applicable"] = Field(
+        default="unknown",
+        description=(
+            "Whether JavaScript executes automatically when the affected page is opened, "
+            "without click, hover, key press, or manual focus."
+        ),
+    )
+    privilege_reaches_contributor: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    ssrf_high_impact_proven: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    csrf_leads_to_accepted_write: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    csrf_multi_step: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    bac_idor_low_impact_object_only: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    discloses_private_content_only: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    file_upload_legacy_extension_only: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    user_interaction_required: Literal["yes", "no", "unknown"] = "unknown"
+    poi_has_own_pop_chain: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    dos_whole_site_impact: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    dos_works_without_large_volume: Literal["yes", "no", "unknown", "not_applicable"] = "not_applicable"
+    privilege_escalation_target: Literal["admin", "non_admin_contributor", "unknown", "not_applicable"] = "not_applicable"
+    component_publicly_distributed: Literal["yes", "no", "unknown"] = "unknown"
+    component_source_unmodified: Literal["yes", "no", "unknown"] = "unknown"
+    component_latest_stable: Literal["yes", "no", "unknown"] = "unknown"
+    component_updated_within_3_years: Literal["yes", "no", "unknown"] = "unknown"
+    wordpress_latest_stable_tested: Literal["yes", "no", "unknown"] = "unknown"
+    active_installs: Optional[int] = Field(default=None, ge=0)
+    cvss_base_score: Optional[float] = Field(default=None, ge=0, le=10)
+    uniqueness_status: Literal["unique", "possible_duplicate", "known_duplicate", "unknown"] = "unknown"
+    attack_complexity: Literal["low", "medium", "high", "unknown"] = "unknown"
+    high_complexity_prerequisite_realistic: Literal["yes", "no", "unknown", "not_applicable"] = "unknown"
+    near_default_configuration: Literal["yes", "no", "unknown"] = "unknown"
+    requires_privileged_nondefault_configuration: Literal["yes", "no", "unknown"] = "unknown"
+    impact_statement: str = Field(default="", max_length=3000)
+    source_refs: List[str] = Field(default_factory=list, max_length=50)
+    evidence_refs: List[str] = Field(default_factory=list, max_length=50)
+    history_check_status: Literal[
+        "not_checked", "patchstack_checked", "other_sources_checked",
+        "sources_unavailable", "unknown",
+    ] = "not_checked"
+    similar_history_refs: List[str] = Field(default_factory=list, max_length=30)
+    history_notes: str = Field(default="", max_length=2000)
+
+
+class WordPressPolicyFocusBatch(BaseModel):
+    """One post-audit Patchstack reportability assessment for each finding."""
+
+    model_config = ConfigDict(extra="forbid")
+    candidates: List[WordPressPolicyCandidateInput] = Field(default_factory=list, max_length=1000)
+    limitations: List[str] = Field(default_factory=list, max_length=100)
 
 class ReportedFindingsBatch(BaseModel):
     """Lean batch schema declared on the report_findings tool."""

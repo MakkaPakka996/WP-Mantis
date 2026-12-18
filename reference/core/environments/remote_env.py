@@ -114,6 +114,9 @@ class RemoteTargetEnvironment(BaseEnvironment):
         healthcheck_cmd: Optional[str] = None,
         reset_cmd: Optional[str] = None,
         reset_argv: Optional[Sequence[str]] = None,
+        reset_user: Optional[str] = None,
+        reset_scope: Optional[str] = None,
+        runtime_target_path: str = "",
         state_probe_cmd: Optional[str] = None,
         rebuild_cmd: Optional[str] = None,
         log_cmd: Optional[str] = None,
@@ -231,6 +234,18 @@ class RemoteTargetEnvironment(BaseEnvironment):
 
         self.healthcheck_cmd = str(healthcheck_cmd).strip() if healthcheck_cmd else None
         self.reset_cmd = str(reset_cmd).strip() if reset_cmd else None
+        self.reset_user = _reject_flag_or_control(str(reset_user), "reset_user") if reset_user is not None and str(reset_user).strip() else None
+        self.reset_scope = str(reset_scope).strip() if reset_scope else ""
+        self.runtime_target_path = str(runtime_target_path or "").strip().replace("\\", "/")
+        if self.runtime_target_path:
+            if not self.runtime_target_path.startswith("/") or "\x00" in self.runtime_target_path:
+                raise ValueError("Remote sandbox 'runtime_target_path' must be an absolute POSIX path.")
+            normalized_runtime_path = posixpath.normpath(self.runtime_target_path)
+            if normalized_runtime_path == "/" or normalized_runtime_path.startswith("/../") or normalized_runtime_path == "/..":
+                raise ValueError("Remote sandbox 'runtime_target_path' must name a bounded plugin directory.")
+            self.runtime_target_path = normalized_runtime_path
+        if self.reset_user and self.transport != "container":
+            raise ValueError("Remote sandbox 'reset_user' is supported only for container transport.")
         if reset_argv is not None:
             if (
                 not isinstance(reset_argv, (list, tuple))
@@ -308,6 +323,15 @@ class RemoteTargetEnvironment(BaseEnvironment):
             return argv
 
         return [*self.exec_argv, cd_wrapped]
+
+    def _build_reset_transport_argv(self, remote_shell_cmd: str) -> List[str]:
+        """Run trusted reset hooks with an optional container-only identity."""
+        if self.transport == "container" and self.reset_user:
+            return [
+                self.container_tool, "exec", "-u", self.reset_user,
+                "-w", self._workdir_posix, self.container, "sh", "-c", remote_shell_cmd,
+            ]
+        return self._build_transport_argv(remote_shell_cmd)
 
     def _build_raw_transport_argv(self, remote_shell_cmd: str, *, with_stdin: bool = False) -> List[str]:
         """Builds transport argv without assuming ``workdir`` already exists."""
@@ -419,7 +443,7 @@ class RemoteTargetEnvironment(BaseEnvironment):
         if self.reset_cmd:
             did_reset = True
             res = run_bounded_subprocess(
-                self._build_transport_argv(self.reset_cmd),
+                self._build_reset_transport_argv(self.reset_cmd),
                 timeout=self.timeout,
                 max_stdout_bytes=_MAX_EXEC_CAPTURE_BYTES,
                 max_stderr_bytes=_MAX_EXEC_CAPTURE_BYTES,
@@ -454,13 +478,22 @@ class RemoteTargetEnvironment(BaseEnvironment):
 
         def _check() -> None:
             if self.healthcheck_cmd:
-                res = run_bounded_subprocess(
-                    self._build_raw_transport_argv(self.healthcheck_cmd),
-                    timeout=min(self.timeout, 15),
-                    max_stdout_bytes=65536,
-                    max_stderr_bytes=65536,
-                    mock_text=True,
-                )
+                def _healthcheck_result():
+                    return run_bounded_subprocess(
+                        self._build_raw_transport_argv(self.healthcheck_cmd),
+                        timeout=min(self.timeout, 15),
+                        max_stdout_bytes=65536,
+                        max_stderr_bytes=65536,
+                        mock_text=True,
+                    )
+
+                res = _healthcheck_result()
+                if (res.timed_out or res.returncode != 0) and (self.reset_cmd or self.reset_argv):
+                    # A prior dynamic run may have damaged the site. When an
+                    # explicit reset hook exists, recover once before refusing
+                    # preflight; never silently downgrade or keep using dirty state.
+                    self._run_reset_sync(strict=True)
+                    res = _healthcheck_result()
                 if res.timed_out or res.returncode != 0:
                     detail = (
                         res.stderr.decode("utf-8", errors="replace").strip()
@@ -494,6 +527,30 @@ class RemoteTargetEnvironment(BaseEnvironment):
                     )
 
         await asyncio.to_thread(_check)
+
+    async def fingerprint_runtime_target(self) -> dict:
+        """Hash the configured plugin directory inside the remote runtime.
+
+        A host-side source manifest alone cannot prove that the Docker plugin is
+        the same version. This explicit check prevents verification against a
+        stale or different mounted plugin tree.
+        """
+        if not self.runtime_target_path:
+            raise ValueError("Remote sandbox runtime_target_path is not configured.")
+        php = r'''$root=$argv[1]; if(!is_dir($root)||is_link($root)){fwrite(STDERR,"runtime target is not a directory\n");exit(2);} $root=realpath($root); $it=new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root,FilesystemIterator::SKIP_DOTS)); $rows=[]; foreach($it as $f){if($f->isLink()||!$f->isFile())continue; $rel=str_replace(DIRECTORY_SEPARATOR,"/",substr($f->getPathname(),strlen($root)+1)); if(array_intersect(explode("/",$rel),[".git",".hg",".svn"]))continue; $rows[]=["path"=>$rel,"sha256"=>hash_file("sha256",$f->getPathname()),"size"=>$f->getSize()];} usort($rows,function($a,$b){return strcmp($a["path"],$b["path"]);}); $mountInfo=@file("/proc/self/mountinfo",FILE_IGNORE_NEW_LINES); if(!is_array($mountInfo)){fwrite(STDERR,"cannot read mount table\n");exit(3);} $best=""; $mountOptions=[]; foreach($mountInfo as $line){$halves=explode(" - ",$line,2); if(count($halves)!==2)continue; $fields=explode(" ",$halves[0]); $mp=preg_replace_callback('/\\\\([0-7]{3})/',function($m){return chr(octdec($m[1]));},$fields[4]??""); $prefix=rtrim($mp,"/")."/"; if($mp===""||!($root===$mp||strncmp($root,$prefix,strlen($prefix))===0))continue; if(strlen($mp)>strlen($best)){$best=$mp;$mountOptions=explode(",",$fields[5]??"");}} if($best===""){fwrite(STDERR,"cannot identify runtime target mount\n");exit(4);} $json=json_encode($rows,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE); echo json_encode(["algorithm"=>"sha256-tree-v1","sha256"=>hash("sha256",$json),"file_count"=>count($rows),"read_only"=>in_array("ro",$mountOptions,true),"mount_point"=>$best,"mount_options"=>$mountOptions],JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE);'''
+        command = f"php -r {shlex.quote(php)} {shlex.quote(self.runtime_target_path)}"
+        result = await self.execute(command, timeout=self.timeout)
+        if result.timed_out or result.exit_code != 0:
+            stderr = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else str(result.stderr or "")
+            raise RuntimeError(f"Could not fingerprint runtime plugin tree (exit={result.exit_code}): {stderr[:1000]}")
+        stdout = result.stdout.decode("utf-8", errors="replace") if isinstance(result.stdout, bytes) else str(result.stdout or "")
+        try:
+            payload = json.loads(stdout.strip().splitlines()[-1])
+        except Exception as exc:
+            raise RuntimeError("Runtime plugin fingerprint command returned malformed output.") from exc
+        if not isinstance(payload, dict) or payload.get("algorithm") != "sha256-tree-v1":
+            raise RuntimeError("Runtime plugin fingerprint has an unsupported format.")
+        return payload
 
     async def _ensure(self) -> None:
         fresh = False
@@ -541,7 +598,11 @@ class RemoteTargetEnvironment(BaseEnvironment):
         await self._ensure()
         if self.reset_cmd or self.reset_argv:
             await asyncio.to_thread(self._run_reset_sync, strict=True)
-            return {"mode": "full-reset-command", "finding_id": finding_id}
+            return {
+                "mode": "full-reset-command",
+                "finding_id": finding_id,
+                **({"scope": self.reset_scope} if self.reset_scope else {}),
+            }
 
         cleanup_cmd = (
             "find . -xdev -type f \\("

@@ -850,6 +850,12 @@ def _make_completion_stamp_callback(node_id: str, on_enter_status: str):
             rc = current_run_context.get()
             if rc is None or not rc.db_path or not rc.run_id or not rc.target_file:
                 return None
+            # A harness-authored incomplete response allows the graph to move
+            # on after an unrecoverable provider-format error. It is a control
+            # flow continuation, not successful node work, so no status may be
+            # stamped for this node.
+            if (getattr(rc, "stage_incomplete_reasons", {}) or {}).get(str(node_id)):
+                return None
             if new_status in ("dynamic_confirmed", "patch_verified") and not rc.sandbox_executed:
                 return None
             apply_completion_stamp(rc, new_status, node_id)
@@ -915,6 +921,74 @@ def create_classifier(node_id: str, routes: list[str], max_visits: int = 1):
     async def _classify(ctx: Context, node_input: Any = None):
         state_key = f"{node_id}_visits"
         visits = ctx.state.get(state_key, 0) + 1
+
+        if node_id == "wp_verification_dispatcher":
+            # A single graph is reused for every ordered candidate, followed by
+            # exactly one Patchstack/report finalizer invocation.
+            try:
+                from core.context import current_run_context
+                run_ctx = current_run_context.get()
+                route = "finalize" if bool(getattr(run_ctx, "verification_finalizer", False)) else "candidate"
+            except Exception:
+                route = DEFAULT_ROUTE
+            if route not in routes:
+                route = DEFAULT_ROUTE
+            return adk.Event(output=node_input, state={state_key: visits}, route=route)
+
+        if node_id == "wordpress_coverage_gate":
+            # Coverage is a real queue. The scheduler gets another bounded
+            # visit while the active campaign still has pending units and the
+            # previous visit made progress. A stalled visit ends the loop so
+            # an agent cannot spin forever without recording evidence.
+            try:
+                from core.context import current_run_context
+                from tools.wordpress_audit_tools import get_wordpress_coverage_progress
+
+                run_ctx = current_run_context.get()
+                progress = get_wordpress_coverage_progress(run_ctx)
+                pending = progress.get("pending_count")
+                previous_pending = ctx.state.get("wordpress_coverage_pending")
+                stalled = previous_pending is not None and pending == previous_pending
+                if pending == 0:
+                    route = "done"
+                    message = "Coverage queue is complete. Continue to findings review."
+                elif pending is None:
+                    route = "done"
+                    message = "Coverage queue could not be read. Preserve the incomplete status and continue to reporting."
+                elif stalled:
+                    route = "done"
+                    message = (
+                        f"Coverage scheduler made no progress. {pending} audit unit(s) remain pending. "
+                        "Preserve them as incomplete and continue to findings review."
+                    )
+                elif max_visits and visits >= max_visits:
+                    route = "exceeded"
+                    message = (
+                        f"Coverage scheduler visit limit reached with {pending} audit unit(s) pending. "
+                        "Preserve them as incomplete and continue to findings review."
+                    )
+                else:
+                    route = "more"
+                    message = (
+                        f"Coverage pass {visits} completed. {pending} audit unit(s) remain pending. "
+                        "Run the next bounded coverage batch."
+                    )
+                return adk.Event(
+                    output=message,
+                    state={
+                        state_key: visits,
+                        "wordpress_coverage_pending": pending,
+                        "wordpress_coverage_progress": progress,
+                    },
+                    route=route,
+                )
+            except Exception as exc:
+                print(f"[wordpress_coverage_gate] could not read coverage progress: {exc}", file=sys.stderr)
+                return adk.Event(
+                    output="Coverage queue could not be read. Preserve incomplete coverage and continue to reporting.",
+                    state={state_key: visits, "wordpress_coverage_pending": None},
+                    route="done",
+                )
 
         verdict = _parse_verdict_value(node_input, routes)
 
@@ -3167,7 +3241,14 @@ CHECKLIST_STAGES = ("planner", "explorer", "researcher")
 #: or judge stage instructions/openers (`reviewer`, `critic`, `reproducer`,
 #: `patcher`, `calibrator`); on the shared-prefix graph forked judges inherit
 #: upstream stem turns under `INHERITED_STEM_NEUTRALITY_RULE` (INV-2).
-HUNTING_STAGES = ("architect", "threat_modeler", "planner", "researcher", "explorer")
+HUNTING_STAGES = (
+    "architect", "threat_modeler", "planner", "researcher", "explorer",
+    # WP-Mantis discovery is intentionally independent of the generated path
+    # map, but it still must see the operator's focus/depth and the campaign
+    # slice chosen by Mantis' existing auto/cross-functional planner.
+    "wordpress_blind_discovery", "wordpress_reverse_sink",
+    "wordpress_coverage_scheduler",
+)
 #: Upstream understanding stages addressed by the `TIER_INTENT` repository
 #: documentation & threat-model inventory (non-single-file scans only). Never
 #: injected into judge stage instructions/openers; on the shared-prefix graph
@@ -3179,7 +3260,10 @@ REPO_DOCS_STAGES = ("architect", "threat_modeler")
 #: calibrator, reflector and reporter work from this run's findings through
 #: tools, and earlier runs' findings in their instructions would be a way
 #: for history to leak into this run's report.
-CONTEXT_STAGES = ("architect", "threat_modeler", "planner", "explorer", "researcher", "reviewer", "critic")
+CONTEXT_STAGES = (
+    "architect", "threat_modeler", "planner", "explorer", "researcher", "reviewer", "critic",
+    "wordpress_blind_discovery", "wordpress_reverse_sink", "wordpress_coverage_scheduler",
+)
 
 
 def _wants_campaign_context(node_id: str) -> bool:
@@ -4945,7 +5029,10 @@ def validate_workflow_topology(
                 warnings.append(msg)
 
     for cid, used_routes in classifier_out_routes.items():
-        if DEFAULT_ROUTE not in used_routes:
+        # The WordPress coverage gate is a deterministic program-owned
+        # classifier. It has explicit complete, stalled and visit-limit exits
+        # and deliberately has no model fallback route.
+        if DEFAULT_ROUTE not in used_routes and cid != "wordpress_coverage_gate":
             msg = f"Classifier '{cid}' has no '{DEFAULT_ROUTE}' fallback edge."
             if strict_synthesis:
                 errors.append(msg)
@@ -5026,9 +5113,20 @@ def load_workflow_from_json(
     reasoning_effort_override: Optional[str] = None,
     load_local: bool = True,
     depth_reasoning_effort: Optional[str] = None,
+    wordpress_mode: str = "static",
 ) -> tuple[Workflow, dict]:
     raw_json, base_dir = load_raw_workflow_with_overlay(json_path, load_local=load_local)
     overlay_meta = raw_json.pop("_overlay_meta", {}) if isinstance(raw_json, dict) else {}
+    execution_mode = str(wordpress_mode or "static").strip().lower()
+    if isinstance(raw_json, dict) and bool((raw_json.get("config") or {}).get("wordpress_audit_profile")):
+        if execution_mode not in {"static", "verification"}:
+            raise ValueError(f"Unsupported WP-Mantis execution mode: {execution_mode}")
+        if execution_mode == "verification":
+            from core.wp_verification import apply_verification_graph
+            raw_json = apply_verification_graph(raw_json)
+        raw_config = raw_json.setdefault("config", {})
+        if isinstance(raw_config, dict):
+            raw_config["_wordpress_execution_mode"] = execution_mode
     validate_llm_env_vars()
 
     spec = WorkflowSpec.model_validate(raw_json)
@@ -5347,6 +5445,16 @@ def load_workflow_from_json(
                 instruction = node_cfg.system_prompt
             else:
                 instruction = get_stage_prompt(node_id, node_cfg.skill or "")
+            if execution_mode == "verification" and node_id in {
+                "wp_patchstack_triage", "reporter"
+            }:
+                instruction += (
+                    "\n\nVERIFICATION-RUN WRITE SAFETY: This workflow has no write_file capability. "
+                    "Ignore any earlier generic instruction to call write_file or save a workspace Markdown file. "
+                    "Do not edit the plugin or create files through tools. Return the complete Chinese "
+                    "Patchstack assessment/report in your final response; the deterministic post-run exporter "
+                    "saves the report and evidence artifacts. The plugin source must be mounted read-only."
+                )
             agent_tools = tools_list
 
             schema_cls = None

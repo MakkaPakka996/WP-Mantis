@@ -1,0 +1,38 @@
+{
+  "case_count": 1118,
+  "cases_sha256": "ddc30e68237edc89d76a016c49cec6241be81c09b1b8b356457104678b6dff0d",
+  "library_name": "Patchstack 积分漏洞库",
+  "library_revision": 1,
+  "limitations": [
+    "Only public reports with positive per-report AXP included in imported snapshots are indexed.",
+    "Public details do not disclose private PoCs or Patchstack triage decisions.",
+    "VDP badges reflect the details-page state when observed, not necessarily the report-submission state.",
+    "Unmapped public vulnerability labels are retained but excluded from normalized exact-type matches.",
+    "Presence of a similar positive-AXP case does not imply current eligibility or predict acceptance."
+  ],
+  "matching_contract": {
+    "acceptance_semantics": "Similar cases are historical precedent signals only; they never modify current-rule eligibility, triage, or submission gates.",
+    "positive_axp_only": true,
+    "primary_match_dimensions": [
+      "normalized_vulnerability_class",
+      "required_privilege"
+    ],
+    "secondary_observation_dimension": "VDP badges are compared only as dated page snapshots when both sources and timestamps exist; they never establish submission-time route.",
+    "vdp_semantics": "VDP status is a details-page observation at observed_at, not submission-time program proof."
+  },
+  "schema_version": 1,
+  "snapshots": [
+    {
+      "details_observed_at": "2026-12-14",
+      "filter": "report_AXP > 0",
+      "input_rows": 1118,
+      "leaderboard_snapshot_date": "2026-12-13",
+      "positive_axp_unique_reports": 1118,
+      "skipped_missing_or_nonpositive_axp": 0,
+      "snapshot_id": "2026-11_12-leaderboard-2026-12-13",
+      "source_file_name": "patchstack_detail_audit_2026-11_12_with_rule_assessment.csv",
+      "source_sha256": "b3dbf723148ca802a29f401a78eaae86593ee64894707a72c78ccbb962917e72"
+    }
+  ],
+  "taxonomy_mapping_version": "wp-mantis-patchstack-types-v1"
+}

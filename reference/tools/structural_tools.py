@@ -387,6 +387,7 @@ async def get_function_boundary(filepath: str, line: int) -> str:
             if (
                 len(getattr(ctx, "group_targets", ()) or ()) <= 1
                 and getattr(ctx, "scan_mode", "") != "cross-functional"
+                and getattr(ctx, "verification_finding_id", None) is None
             ):
                 req_target = os.path.realpath(os.path.join(ctx.jail_dir, resolved))
                 real_target = os.path.realpath(ctx.target_file)

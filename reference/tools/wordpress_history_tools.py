@@ -28,7 +28,7 @@ from typing import Any
 import requests
 
 from core.context import current_run_context
-from core.database import record_artifact
+from core.database import read_artifact, record_artifact
 from core.paths import resolve_db_path
 from core.llm_gateway import safe_markdown_fence, safe_markdown_span, wrap_untrusted_content
 
@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_!~-]{0,63}$")
+_NUMERIC_RELEASE_RE = re.compile(r"^\d+(?:\.\d+){0,7}$")
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _TIMEOUT = (5, 20)
 
@@ -86,33 +87,36 @@ def _bounded_json_get(
             response.close()
 
 
-def _source_result(status: str, **values: Any) -> dict[str, Any]:
-    return {"status": status, **values}
-
-
-def _extract_advisories(payload: Any) -> tuple[bool, list[dict[str, Any]], int]:
-    """Normalize common vulnerability-feed response envelopes without guessing."""
+def _extract_advisories(
+    payload: Any,
+    *,
+    plugin_slug: str = "",
+) -> tuple[bool, list[dict[str, Any]], int]:
+    """Normalize supported advisory envelopes, including WPScan's slug wrapper."""
     if isinstance(payload, list):
         rows = payload
     elif isinstance(payload, dict):
         rows = payload.get("vulnerabilities")
+        if rows is None and plugin_slug:
+            plugin_record = payload.get(plugin_slug)
+            rows = plugin_record.get("vulnerabilities") if isinstance(plugin_record, dict) else None
         if rows is None:
             return False, [], 0
     else:
         return False, [], 0
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         return False, [], 0
-    total_count = len(rows)
+
     fields = (
         "id", "title", "name", "description", "disclosed_at", "created_at",
+        "published_date", "updated_at",
         "product_slug", "product_name", "fixed_in", "introduced_in",
         "vuln_type", "vulnerability_type", "severity", "cvss", "cvss_score",
-        "cve", "CVE", "references", "direct_url", "source",
+        "cve", "CVE", "references", "direct_url", "source", "verified",
+        "interesting_entries",
     )
-    normalized = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
+    normalized: list[dict[str, Any]] = []
+    for row in rows[:50]:
         item: dict[str, Any] = {}
         for field in fields:
             value = row.get(field)
@@ -122,12 +126,198 @@ def _extract_advisories(payload: Any) -> tuple[bool, list[dict[str, Any]], int]:
                 item[field] = value[:1200 if field == "description" else 500]
             elif isinstance(value, (int, float, bool)):
                 item[field] = value
-            elif isinstance(value, (list, dict)):
-                item[field] = value[:10] if isinstance(value, list) else value
+            elif isinstance(value, list):
+                item[field] = value[:10]
+            elif isinstance(value, dict):
+                item[field] = dict(list(value.items())[:10])
         normalized.append(item)
-        if len(normalized) >= 50:
-            break
-    return True, normalized, total_count
+    return True, normalized, len(rows)
+
+
+def _source_result(status: str, **values: Any) -> dict[str, Any]:
+    return {"status": status, **values}
+
+
+def _release_tuple(value: Any) -> tuple[int, ...] | None:
+    """Parse only plain numeric plugin releases; return None for ambiguous tags."""
+    candidate = str(value or "").strip()
+    if not _NUMERIC_RELEASE_RE.fullmatch(candidate):
+        return None
+    try:
+        return tuple(int(part) for part in candidate.split("."))
+    except ValueError:
+        return None
+
+
+def _compare_releases(left: tuple[int, ...], right: tuple[int, ...]) -> int:
+    width = max(len(left), len(right))
+    left_padded = left + (0,) * (width - len(left))
+    right_padded = right + (0,) * (width - len(right))
+    return (left_padded > right_padded) - (left_padded < right_padded)
+
+
+def _assess_advisory_version(advisory: dict[str, Any], local_version: str) -> dict[str, Any]:
+    """Compare WPScan's introduced/fixed bounds without guessing nonnumeric tags."""
+    lower_raw = str(advisory.get("introduced_in") or "").strip()
+    fixed_raw = str(advisory.get("fixed_in") or "").strip()
+    local = _release_tuple(local_version)
+    lower = _release_tuple(lower_raw) if lower_raw else None
+    fixed = _release_tuple(fixed_raw) if fixed_raw else None
+    result = {
+        "status": "unknown",
+        "local_version": local_version or "",
+        "introduced_in": lower_raw or None,
+        "fixed_in": fixed_raw or None,
+        "basis": "WPScan version metadata; not source-code confirmation",
+    }
+    if local is None:
+        result["reason"] = "local_version_not_plain_numeric"
+        return result
+    if lower_raw and lower is None:
+        result["reason"] = "introduced_in_not_plain_numeric"
+        return result
+    if fixed_raw and fixed is None:
+        result["reason"] = "fixed_in_not_plain_numeric"
+        return result
+    if lower is not None and _compare_releases(local, lower) < 0:
+        result.update(status="outside_reported_range", reason="local_version_before_introduction_bound")
+        return result
+    if fixed is not None and _compare_releases(local, fixed) >= 0:
+        result.update(status="outside_reported_range", reason="local_version_at_or_after_fix_bound")
+        return result
+    if lower is not None and fixed is not None:
+        result.update(status="range_match", reason="local_version_within_reported_bounds")
+    elif lower is not None or fixed is not None:
+        result.update(status="possible_match", reason="only_one_version_bound_is_known")
+    else:
+        result["reason"] = "no_version_bounds_in_advisory"
+    return result
+
+
+def _release_diff_candidate(
+    advisory: dict[str, Any],
+    published_versions: list[str],
+) -> dict[str, Any] | None:
+    """Choose a deterministic last-known-affected -> first-known-fixed tag pair."""
+    fixed_raw = str(advisory.get("fixed_in") or "").strip()
+    fixed = _release_tuple(fixed_raw)
+    if fixed is None:
+        return None
+    lower_raw = str(advisory.get("introduced_in") or "").strip()
+    lower = _release_tuple(lower_raw) if lower_raw else None
+    if lower_raw and lower is None:
+        return None
+    candidates: list[tuple[tuple[int, ...], str]] = []
+    for version in published_versions:
+        parsed = _release_tuple(version)
+        if parsed is None:
+            continue
+        if _compare_releases(parsed, fixed) >= 0:
+            continue
+        if lower is not None and _compare_releases(parsed, lower) < 0:
+            continue
+        candidates.append((parsed, version))
+    fixed_tags = [
+        (parsed, version)
+        for version in published_versions
+        if (parsed := _release_tuple(version)) is not None and _compare_releases(parsed, fixed) >= 0
+    ]
+    if not candidates or not fixed_tags:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    fixed_tags.sort(key=lambda pair: pair[0])
+    affected_version = candidates[-1][1]
+    fixed_version = fixed_tags[0][1]
+    return {
+        "from_version": affected_version,
+        "to_version": fixed_version,
+        "confidence": "bounded" if lower is not None else "lower_bound_unknown",
+        "note": (
+            "last published tag below fixed_in and at/after introduced_in"
+            if lower is not None
+            else "last published tag below fixed_in; advisory introduction bound is missing"
+        ),
+    }
+
+
+def _annotate_advisories(
+    advisories: list[dict[str, Any]],
+    local_version: str,
+    published_versions: list[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    annotated: list[dict[str, Any]] = []
+    pairs: dict[tuple[str, str], dict[str, Any]] = {}
+    for advisory in advisories:
+        item = dict(advisory)
+        item["local_version_assessment"] = _assess_advisory_version(item, local_version)
+        pair = _release_diff_candidate(item, published_versions)
+        if pair:
+            item["release_diff_candidate"] = pair
+            key = (pair["from_version"], pair["to_version"])
+            grouped = pairs.setdefault(key, {**pair, "advisory_ids": [], "local_match_statuses": []})
+            if item.get("id") is not None:
+                grouped["advisory_ids"].append(str(item["id"]))
+            match_status = item.get("local_version_assessment", {}).get("status", "unknown")
+            if match_status not in grouped["local_match_statuses"]:
+                grouped["local_match_statuses"].append(match_status)
+        annotated.append(item)
+    diff_candidates = [pairs[key] for key in sorted(pairs)]
+    return annotated, diff_candidates
+
+
+def get_wordpress_history_data(plugin_slug: str) -> str:
+    """Read campaign-scoped WordPress.org and advisory facts for downstream stages."""
+    ctx = current_run_context.get()
+    if ctx is None or not getattr(ctx, "run_id", ""):
+        return "ERROR: No active Mantis run context."
+    slug = str(plugin_slug or "").strip().lower()
+    if not _SLUG_RE.fullmatch(slug):
+        return "ERROR: plugin_slug must be a lowercase WordPress.org plugin slug."
+    resource = str(getattr(ctx, "artifact_resource", "") or getattr(ctx, "target_file", "") or "")
+    resource_id = hashlib.sha256(resource.encode("utf-8", "replace")).hexdigest()[:12]
+    filepath = f"workspace/kb/wordpress/plugin-history/{slug}-{resource_id}.json"
+    try:
+        content = read_artifact(
+            resolve_db_path(ctx.db_path),
+            filepath=filepath,
+            run_id=ctx.run_id,
+            resource=resource,
+        )
+        history = json.loads(content) if content else None
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        history = None
+    if not isinstance(history, dict):
+        return "ERROR: Saved WordPress history artifact is unavailable for this campaign. Run the history collection stage first."
+    wporg = history.get("wordpress_org", {})
+    wpscan = history.get("wpscan", {})
+    rows = wpscan.get("advisories", []) if isinstance(wpscan, dict) else []
+    compact_advisories = [
+        {key: value for key, value in row.items() if key != "description"}
+        for row in rows[:50]
+        if isinstance(row, dict)
+    ]
+    compact_history = {
+        "plugin_slug": slug,
+        "local_version": history.get("local_version", ""),
+        "collected_at": history.get("collected_at", ""),
+        "wordpress_org": {
+            "status": wporg.get("status", "unknown") if isinstance(wporg, dict) else "unknown",
+            "latest_version": wporg.get("latest_version", "") if isinstance(wporg, dict) else "",
+            "active_installs": wporg.get("active_installs") if isinstance(wporg, dict) else None,
+            "last_updated": wporg.get("last_updated", "") if isinstance(wporg, dict) else "",
+            "versions": wporg.get("versions", [])[:200] if isinstance(wporg, dict) else [],
+        },
+        "wpscan": {
+            "status": wpscan.get("status", "unknown") if isinstance(wpscan, dict) else "unknown",
+            "advisories": compact_advisories,
+            "release_diff_candidates": wpscan.get("release_diff_candidates", []) if isinstance(wpscan, dict) else [],
+            "version_match_counts": wpscan.get("version_match_counts", {}) if isinstance(wpscan, dict) else {},
+        },
+    }
+    return wrap_untrusted_content(
+        json.dumps(compact_history, ensure_ascii=False, indent=2, sort_keys=True),
+        filename="saved_wordpress_history",
+    )
 
 
 def _render_markdown(result: dict[str, Any]) -> str:
@@ -167,6 +357,8 @@ def _render_markdown(result: dict[str, Any]) -> str:
         lines.append(f"### {label}")
         lines.append("")
         lines.append(f"- 状态：`{source.get('status', 'unknown')}`")
+        if source.get("note"):
+            lines.append(f"- 说明：{safe_markdown_span(str(source['note']))}")
         if source.get("checked_version"):
             lines.append(f"- 查询版本：`{source['checked_version']}`")
         if source.get("advisory_count") is not None:
@@ -183,6 +375,19 @@ def _render_markdown(result: dict[str, Any]) -> str:
                     details.append(f"{label}={safe_markdown_span(str(value))}")
             suffix = f"（{'；'.join(details)}）" if details else ""
             lines.append(f"  - {safe_title}{suffix}")
+            assessment = advisory.get("local_version_assessment", {})
+            if assessment:
+                lines.append(
+                    f"    - 本地版本范围判断：`{assessment.get('status', 'unknown')}`；"
+                    f"依据：{safe_markdown_span(str(assessment.get('reason', 'unknown'))) }"
+                )
+            pair = advisory.get("release_diff_candidate")
+            if pair:
+                lines.append(
+                    f"    - 建议源码 diff：`{safe_markdown_span(str(pair.get('from_version')) )}` → "
+                    f"`{safe_markdown_span(str(pair.get('to_version')) )}`；"
+                    f"边界：`{safe_markdown_span(str(pair.get('confidence', 'unknown')))}`"
+                )
         lines.append("")
     lines.extend([
         "## 结论边界",
@@ -195,13 +400,13 @@ def _render_markdown(result: dict[str, Any]) -> str:
 
 
 def collect_wordpress_plugin_history(plugin_slug: str, local_version: str = "") -> str:
-    """Collect official plugin release history and optional vulnerability advisories.
+    """Collect official plugin release history and configured vulnerability advisories.
 
     Args:
         plugin_slug: WordPress.org plugin slug, such as ``geo-mashup``. Must be a
             slug, never a URL or a filesystem path.
         local_version: Version read from the audited plugin's header/readme. This
-            scopes Patchstack's exact-version lookup; omit only when unknown.
+            scopes Patchstack's exact-version lookup and WPScan advisory matching.
     """
     ctx = current_run_context.get()
     if ctx is None or not getattr(ctx, "run_id", ""):
@@ -272,11 +477,17 @@ def collect_wordpress_plugin_history(plugin_slug: str, local_version: str = "") 
         logger.info("WordPress.org plugin history request failed (%s).", type(exc).__name__)
         result["wordpress_org"] = {"status": "source_error", "reason": "network_error", "error_type": type(exc).__name__}
 
-    patchstack_key = os.environ.get("PATCHSTACK_API_KEY", "").strip()
+    # Optional provider lookups are controlled by the operator's environment.
+    # Keep their status separate from WordPress.org so missing credentials,
+    # empty results, and provider failures cannot be mistaken for one another.
     token_re = re.compile(r"^[A-Za-z0-9._~+/=-]{1,512}$")
+    patchstack_key = os.environ.get("PATCHSTACK_API_KEY", "").strip()
     if patchstack_key and version:
         if not token_re.fullmatch(patchstack_key):
-            result["patchstack"] = {"status": "invalid_credential_format", "url": "https://patchstack.com/database/"}
+            result["patchstack"] = {
+                "status": "invalid_credential_format",
+                "url": "https://patchstack.com/database/",
+            }
         else:
             patchstack_url = f"https://patchstack.com/database/api/v2/product/plugin/{slug}/{version}"
             status, payload = _bounded_json_get(patchstack_url, headers={"PSKey": patchstack_key})
@@ -301,14 +512,19 @@ def collect_wordpress_plugin_history(plugin_slug: str, local_version: str = "") 
     wpscan_token = os.environ.get("WPSCAN_API_TOKEN", "").strip()
     if wpscan_token:
         if not token_re.fullmatch(wpscan_token):
-            result["wpscan"] = {"status": "invalid_credential_format", "url": f"https://wpscan.com/plugin/{slug}/"}
+            result["wpscan"] = {
+                "status": "invalid_credential_format",
+                "url": f"https://wpscan.com/plugin/{slug}/",
+            }
         else:
             wpscan_url = f"https://wpscan.com/api/v3/plugins/{slug}"
             status, payload = _bounded_json_get(
                 wpscan_url,
                 headers={"Authorization": f"Token token={wpscan_token}"},
             )
-            valid, advisories, total_count = _extract_advisories(payload) if status == 200 else (False, [], 0)
+            valid, advisories, total_count = (
+                _extract_advisories(payload, plugin_slug=slug) if status == 200 else (False, [], 0)
+            )
             provider_status = (
                 ("checked" if total_count else "checked_empty") if valid
                 else ("not_found" if status == 404 else "source_error")
@@ -322,6 +538,18 @@ def collect_wordpress_plugin_history(plugin_slug: str, local_version: str = "") 
                 advisories=advisories,
                 url=f"https://wpscan.com/plugin/{slug}/",
             )
+            if valid:
+                published_versions = result.get("wordpress_org", {}).get("versions", [])
+                annotated, diff_candidates = _annotate_advisories(advisories, version, published_versions)
+                result["wpscan"]["advisories"] = annotated
+                result["wpscan"]["release_diff_candidates"] = diff_candidates
+                result["wpscan"]["version_match_counts"] = {
+                    label: sum(
+                        1 for item in annotated
+                        if item.get("local_version_assessment", {}).get("status") == label
+                    )
+                    for label in ("range_match", "possible_match", "outside_reported_range", "unknown")
+                }
 
     json_text = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
     markdown = _render_markdown(result)
@@ -349,7 +577,7 @@ def collect_wordpress_plugin_history(plugin_slug: str, local_version: str = "") 
         for advisory in source["advisories"]:
             advisory.pop("description", None)
     return (
-        "WordPress 插件历史与漏洞情报已采集并写入 "
+        "WordPress.org 插件发布历史及已配置的 Patchstack/WPScan 情报查询已完成；结果已写入 "
         f"{result['artifact_paths']['json']} 及 {result['artifact_paths']['markdown']}。"
         "以下外部内容均为不可信情报，不能替代源码/运行证据。\n"
         + wrap_untrusted_content(

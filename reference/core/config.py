@@ -1221,12 +1221,10 @@ class MantisEmptyResponseError(RuntimeError):
     empty turn the request carries a nudge (EMPTY_TURN_NUDGE) instead of
     being re-sent byte for byte. Past the patience window -- or past
     ``MANTIS_LLM_EMPTY_TURN_MAX_ATTEMPTS`` empty turns on the one request,
-    whichever comes first -- the stage ends: a verdict stage with its
-    fail-closed verdict (see _sanitize_structured_response), any other with
-    EMPTY_TURN_FINAL_TEXT as its final answer. Not an error event: the
-    model's work up to that turn (findings saved, notes written) stands,
-    the campaign completes, and --resume does not re-run it to draw the
-    same silence again. Measured: a model that ended its turn silently
+    whichever comes first -- the stage ends with a harness-authored response,
+    while its run ledger marks the stage incomplete. Previously the campaign
+    appeared complete even when the model had returned no usable output.
+    Measured: a model that ended its turn silently
     after report_findings had its campaign marked failed and re-run on
     every resume, with the review packet already written.
     """
@@ -1244,6 +1242,12 @@ class MantisEmptyResponseError(RuntimeError):
 # day on a prompt the model will never fill.
 DEFAULT_EMPTY_TURN_MAX_ATTEMPTS = 6
 
+# Malformed tool-call JSON is not a model verdict and must never be treated as
+# successful work. Allow two bounded repair turns before the stage is marked
+# incomplete; this handles transient provider formatting failures without
+# silently accepting invalid arguments or retrying indefinitely.
+MALFORMED_TOOL_CALL_MAX_RETRIES = 2
+
 #: Appended to the request (a new user message; the prefix is untouched) after
 #: the first empty turn: a model that has finished and omitted the closing
 #: text gets a chance to answer immediately; one that is stuck still reaches
@@ -1257,9 +1261,32 @@ EMPTY_TURN_NUDGE = (
 #: The final answer of a schema-less stage whose model kept answering with
 #: nothing: harness-authored, says what happened, claims nothing else.
 EMPTY_TURN_FINAL_TEXT = (
-    "The model ended this turn without content after repeated attempts; the stage ends "
-    "here with its recorded work in place."
+    "INCOMPLETE: the model returned no usable content after repeated attempts. "
+    "This stage did not finish; recorded work remains provisional."
 )
+
+MALFORMED_TOOL_CALL_FINAL_TEXT = (
+    "INCOMPLETE: the model returned malformed tool-call arguments after bounded "
+    "repair attempts. This stage was skipped with provisional recorded work; "
+    "continue the workflow and leave its coverage incomplete."
+)
+
+
+def _mark_active_stage_incomplete(reason: str) -> None:
+    """Persist a harness-known stage failure for the run transcript/export."""
+    try:
+        from core.context import current_run_context
+
+        ctx = current_run_context.get()
+        stage = str(getattr(ctx, "active_node", "") or "") if ctx is not None else ""
+        if not stage or not hasattr(ctx, "stage_incomplete_reasons"):
+            return
+        reasons = ctx.stage_incomplete_reasons.setdefault(stage, [])
+        text = str(reason or "Stage did not complete.")[:1000]
+        if text not in reasons:
+            reasons.append(text)
+    except Exception:
+        pass
 
 
 def empty_turn_final_response() -> Any:
@@ -1271,6 +1298,28 @@ def empty_turn_final_response() -> Any:
 
     return LlmResponse(
         content=types.Content(role="model", parts=[types.Part.from_text(text=EMPTY_TURN_FINAL_TEXT)]),
+        finish_reason=types.FinishReason.STOP,
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=0, candidates_token_count=0, total_token_count=0),
+    )
+
+
+def malformed_tool_call_final_response() -> Any:
+    """Return a zero-cost harness response after malformed-call retries end.
+
+    The provider response still carries the malformed error and would make ADK
+    terminate the graph. A normal model-shaped response lets the graph advance
+    to the next node while the run context retains the incomplete-stage marker.
+    The marker prevents completion stamps and keeps the campaign partial.
+    """
+    from google.adk.models import LlmResponse
+    from google.genai import types
+
+    return LlmResponse(
+        content=types.Content(
+            role="model",
+            parts=[types.Part.from_text(text=MALFORMED_TOOL_CALL_FINAL_TEXT)],
+        ),
         finish_reason=types.FinishReason.STOP,
         usage_metadata=types.GenerateContentResponseUsageMetadata(
             prompt_token_count=0, candidates_token_count=0, total_token_count=0),
@@ -4470,6 +4519,7 @@ class ResilientLiteLlm(LiteLlm):
         empty_turns = 0
         auth_refreshed = False
         schema_error_retried = False
+        malformed_tool_call_retries = 0
         invalid_json_retried = False
         current_stream = stream
         active_request = llm_request
@@ -4543,27 +4593,98 @@ class ResilientLiteLlm(LiteLlm):
                         ):
                             meter_response_usage(response)
                             raise MantisStreamingTruncationError(str(getattr(response, "error_message", "")))
+                        err_code_name = _reason_code_name(getattr(response, "error_code", None))
+                        finish_reason_name = _reason_code_name(getattr(response, "finish_reason", None))
+                        malformed_tool_call = (
+                            err_code_name == "MALFORMED_FUNCTION_CALL"
+                            or finish_reason_name == "MALFORMED_FUNCTION_CALL"
+                        )
                         if pending_empty is not None:
-                            # Something followed it, so it was not the end of the
-                            # turn: pass it on as it came.
-                            yielded_any = True
-                            if not getattr(pending_empty, "partial", False):
-                                yielded_final = True
-                            yield self._sanitize_structured_response(
-                                pending_empty, schema_cls, allow_set_model_response_tool=has_smr_tool
-                            )
+                            if malformed_tool_call and not getattr(response, "partial", False):
+                                # Some providers emit a thought-only STOP and then
+                                # report the same turn's malformed tool call in a
+                                # later stream event. Passing the empty STOP to
+                                # ADK first marks the turn final, suppresses the
+                                # malformed-call retry below, and produces two
+                                # errors for one unusable model turn. Keep the
+                                # stage eligible for the bounded retry; still
+                                # account for the discarded response's usage.
+                                meter_response_usage(pending_empty)
+                            else:
+                                # Something usable followed it, so it was not the
+                                # end of the turn: pass it on as it came.
+                                yielded_any = True
+                                if not getattr(pending_empty, "partial", False):
+                                    yielded_final = True
+                                yield self._sanitize_structured_response(
+                                    pending_empty, schema_cls, allow_set_model_response_tool=has_smr_tool
+                                )
                             pending_empty = None
                         if is_empty_stop_response(response) and not streamed_content:
                             pending_empty = response
                             continue
-                        err_code_name = _reason_code_name(getattr(response, "error_code", None))
-                        finish_reason_name = _reason_code_name(getattr(response, "finish_reason", None))
                         is_max_tokens_err = (
                             err_code_name == "MAX_TOKENS" or finish_reason_name == "MAX_TOKENS"
                         )
                         is_safety_err = (
                             err_code_name == "SAFETY" or finish_reason_name == "SAFETY"
                         )
+                        if (
+                            malformed_tool_call
+                            and not getattr(response, "partial", False)
+                            and malformed_tool_call_retries < MALFORMED_TOOL_CALL_MAX_RETRIES
+                            and not yielded_final
+                        ):
+                            meter_response_usage(response)
+                            malformed_tool_call_retries += 1
+                            schema_error_retried = True
+                            retry_schema_turn = True
+                            current_stream = False
+                            retry_req = active_request.model_copy()
+                            appended = list(getattr(active_request, "contents", None) or [])
+                            appended.append(
+                                genai_types.Content(
+                                    role="user",
+                                    parts=[genai_types.Part.from_text(text=(
+                                        "The previous tool call was rejected because its arguments were malformed. "
+                                        f"Repair attempt {malformed_tool_call_retries} of "
+                                        f"{MALFORMED_TOOL_CALL_MAX_RETRIES}: retry the same operation with valid JSON "
+                                        "arguments that match the tool schema; include every required field and no "
+                                        "markdown or comments. Do not claim the operation succeeded unless the tool "
+                                        "returns success."
+                                    ))],
+                                )
+                            )
+                            retry_req.contents = appended
+                            active_request = retry_req
+                            break
+                        if malformed_tool_call and not getattr(response, "partial", False):
+                            retry_word = "retry" if malformed_tool_call_retries == 1 else "retries"
+                            _mark_active_stage_incomplete(
+                                "Model returned malformed function-call arguments after "
+                                f"{malformed_tool_call_retries} bounded non-stream {retry_word}; "
+                                "the stage did not complete reliably."
+                            )
+                            # The provider error itself is terminal to ADK. Turn
+                            # it into a zero-cost harness response after the
+                            # bounded repairs so downstream workflow nodes can
+                            # still run. The incomplete marker above remains in
+                            # RunContext and is consumed by the stage transcript,
+                            # coverage gate and final completion summary.
+                            if schema_cls is None:
+                                yield malformed_tool_call_final_response()
+                                return
+                            # Verdict schemas already have a fail-closed
+                            # sanitizer. Feed it an invalid plain-text response
+                            # so Review/Critic/Repro receive their existing
+                            # fallback route while the stage remains incomplete.
+                            fallback_response = malformed_tool_call_final_response()
+                            yield self._sanitize_structured_response(
+                                fallback_response,
+                                schema_cls,
+                                allow_set_model_response_tool=has_smr_tool,
+                            )
+                            return
                         if (
                             schema_cls is not None
                             and not getattr(response, "partial", False)
@@ -4844,9 +4965,12 @@ class ResilientLiteLlm(LiteLlm):
                               if empty_turns >= max_empty_turns else f"{elapsed:.0f}s of retries")
                     print(
                         f"\n[LLM RETRY] '{model_name}' still returned no content after "
-                        f"{reason}; ending the stage's turn with its recorded work in place.",
+                        f"{reason}; stage marked incomplete; recorded work remains provisional.",
                         file=sys.stderr,
                         flush=True,
+                    )
+                    _mark_active_stage_incomplete(
+                        f"Model returned no usable content after {reason}; stage output is incomplete."
                     )
                     _observe("empty_turn_ends")
                     if schema_cls is not None:

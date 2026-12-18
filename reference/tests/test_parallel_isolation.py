@@ -444,7 +444,8 @@ class CampaignTokenShareTest(unittest.TestCase):
         self.assertEqual(on_disk["campaigns"], [{
             "target": "/r/a", "files": ["/r/a/x.py"], "status": "done", "pause_trigger": "",
             "tokens": 500, "fresh_tokens": 300, "cached_tokens": 200, "llm_calls": 1,
-            "elapsed_seconds": 3.0, "nodes": ["history", "researcher", "reporter"]}])
+            "elapsed_seconds": 3.0, "nodes": ["history", "researcher", "reporter"],
+            "incomplete_stages": []}])
         # The first word on a campaign stands.
         main._note_campaign_spend("/r/a", ["/r/a/x.py"], scope, "paused", pause_trigger="token_budget")
         self.assertEqual(json.loads(Path(path).read_text())["campaigns"][0]["status"], "done")

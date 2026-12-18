@@ -1,0 +1,185 @@
+{
+  "name": "mantis_vulnerability_pipeline",
+  "config": {
+    "db_path": "knowledge.db",
+    "retry_attempts": 3,
+    "default_model": "vertex_ai/gemini-3.8-flash",
+    "reasoning_effort": "medium",
+    "context_editing_trigger_tokens": 180000,
+    "timeout": 180,
+    "seed_prompt": "Initial Task Input: Evaluate {filepath}",
+    "sandbox": {
+      "type": "static-only",
+      "options": {}
+    }
+  },
+  "budget": {
+    "max_wall_clock_seconds": 43200,
+    "max_tokens": 10000000,
+    "max_graph_steps": 500,
+    "max_node_visits": 50,
+    "max_llm_calls": 2000,
+    "max_node_tool_calls": 200
+  },
+  "nodes": [
+    {
+      "id": "history",
+      "type": "agent",
+      "reasoning_effort": "low",
+      "tools": ["get_git_log", "get_git_diff", "read_file", "write_file", "list_files", "get_summary"]
+    },
+    {
+      "id": "structural_index",
+      "type": "agent",
+      "reasoning_effort": "low",
+      "tools": ["read_file", "write_file", "list_files", "run_sandbox"]
+    },
+    {
+      "id": "architect",
+      "type": "agent",
+      "prefix_group": "audit_stem",
+      "reasoning_effort": "medium",
+      "tools": ["read_file", "write_file", "list_files", "record_summary", "get_summary"]
+    },
+    {
+      "id": "threat_modeler",
+      "type": "agent",
+      "fork_from": "architect",
+      "prefix_group": "audit_stem",
+      "reasoning_effort": "medium",
+      "tools": ["read_file", "write_file", "list_files", "get_summary", "record_threat_model", "get_threat_model"]
+    },
+    {
+      "id": "planner",
+      "type": "agent",
+      "fork_from": "threat_modeler",
+      "prefix_group": "audit_stem",
+      "reasoning_effort": "medium",
+      "tools": ["read_file", "write_file", "list_files", "get_summary", "get_threat_model", "record_plan", "get_plan"]
+    },
+    {
+      "id": "explorer",
+      "type": "agent",
+      "fork_from": "planner",
+      "prefix_group": "audit_stem",
+      "reasoning_effort": "medium",
+      "tools": ["list_files", "read_file", "get_summary", "get_threat_model", "get_plan", "find_symbol", "find_callers", "find_callees", "get_function_boundary", "write_file"]
+    },
+    {
+      "id": "researcher",
+      "type": "agent",
+      "fork_from": "explorer",
+      "prefix_group": "audit_stem",
+      "reasoning_effort": "medium",
+      "tools": ["read_file", "write_file", "list_files", "get_summary", "get_threat_model", "get_plan", "report_findings", "get_findings", "find_symbol", "find_callers", "find_callees", "get_function_boundary", "record_regression_check", "list_prior_findings"]
+    },
+    {
+      "id": "findings_gate",
+      "type": "classifier",
+      "routes": ["clean"]
+    },
+    {
+      "id": "deduplicator",
+      "type": "agent",
+      "reasoning_effort": "low",
+      "tools": ["read_file", "write_file", "list_files", "get_findings", "dedupe_findings"]
+    },
+    {
+      "id": "reviewer",
+      "type": "agent",
+      "fork_from": "explorer",
+      "prefix_group": "audit_stem",
+      "reasoning_effort": "medium",
+      "tools": ["read_file", "list_files", "get_findings", "get_threat_model", "get_summary", "find_symbol", "find_callers", "find_callees", "get_function_boundary", "record_regression_check", "list_prior_findings"],
+      "output_schema": "ReviewVerdict",
+      "output_key": "verdict"
+    },
+    {
+      "id": "reviewer_classifier",
+      "type": "classifier",
+      "routes": ["confirmed"]
+    },
+    {
+      "id": "critic",
+      "type": "agent",
+      "fork_from": "explorer",
+      "prefix_group": "audit_stem",
+      "reasoning_effort": "medium",
+      "tools": ["read_file", "get_findings", "get_threat_model", "find_symbol", "find_callers", "find_callees", "get_function_boundary"],
+      "output_schema": "CriticVerdict",
+      "output_key": "verdict"
+    },
+    {
+      "id": "critic_classifier",
+      "type": "classifier",
+      "routes": ["viable"]
+    },
+    {
+      "id": "reproducer",
+      "type": "agent",
+      "fork_from": "explorer",
+      "prefix_group": "audit_stem",
+      "reasoning_effort": "medium",
+      "skip_when_static": true,
+      "tools": ["run_sandbox", "run_sandbox_with_evidence", "get_findings", "get_threat_model", "read_file", "write_file", "get_function_boundary", "find_callers", "get_prior_poc", "record_regression_check", "list_prior_findings"],
+      "on_enter_status": "static_confirmed",
+      "output_schema": "ReproVerdict",
+      "output_key": "verdict"
+    },
+    {
+      "id": "repro_classifier",
+      "type": "classifier",
+      "routes": ["success"]
+    },
+    {
+      "id": "chainer",
+      "type": "agent",
+      "reasoning_effort": "high",
+      "tools": ["read_file", "write_file", "get_findings", "get_threat_model", "record_exploit_chain"]
+    },
+    {
+      "id": "calibrator",
+      "type": "agent",
+      "reasoning_effort": "medium",
+      "tools": ["score_risk", "calibrate_finding", "get_findings", "get_threat_model", "read_file", "write_file"],
+      "output_schema": "FindingCalibration"
+    },
+    {
+      "id": "reflector",
+      "type": "agent",
+      "reasoning_effort": "medium",
+      "tools": ["read_file", "write_file", "get_findings", "record_learning"]
+    },
+    {
+      "id": "reporter",
+      "type": "agent",
+      "reasoning_effort": "medium",
+      "tools": ["read_file", "write_file", "get_findings", "get_plan", "get_threat_model", "get_summary", "generate_report"]
+    }
+  ],
+  "edges": [
+    {"from": "START", "to": "history"},
+    {"from": "history", "to": "structural_index"},
+    {"from": "structural_index", "to": "architect"},
+    {"from": "architect", "to": "threat_modeler"},
+    {"from": "threat_modeler", "to": "planner"},
+    {"from": "planner", "to": "explorer"},
+    {"from": "explorer", "to": "researcher"},
+    {"from": "researcher", "to": "findings_gate"},
+    {"from": "findings_gate", "to": "deduplicator", "on": "__DEFAULT__"},
+    {"from": "findings_gate", "to": "reporter", "on": "clean"},
+    {"from": "deduplicator", "to": "reviewer"},
+    {"from": "reviewer", "to": "reviewer_classifier"},
+    {"from": "reviewer_classifier", "to": "critic", "on": "confirmed"},
+    {"from": "reviewer_classifier", "to": "calibrator", "on": "__DEFAULT__"},
+    {"from": "critic", "to": "critic_classifier"},
+    {"from": "critic_classifier", "to": "reproducer", "on": "viable"},
+    {"from": "critic_classifier", "to": "calibrator", "on": "__DEFAULT__"},
+    {"from": "reproducer", "to": "repro_classifier"},
+    {"from": "repro_classifier", "to": "chainer", "on": "success"},
+    {"from": "repro_classifier", "to": "calibrator", "on": "__DEFAULT__"},
+    {"from": "chainer", "to": "calibrator"},
+    {"from": "calibrator", "to": "reflector"},
+    {"from": "reflector", "to": "reporter"}
+  ]
+}

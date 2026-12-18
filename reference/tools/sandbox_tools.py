@@ -14,12 +14,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import hmac
 import json
 import os
 import posixpath
 import re
 import secrets
 import shlex
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,6 +36,29 @@ from google.adk.environment import ExecutionResult
 
 MANTIS_SENTINEL_TOKEN = "MANTIS_REACHED_ENTRYPOINT"
 DEFAULT_UNATTRIBUTED_SENTINEL_PATH = ".mantis_reached_sentinel"
+DEFAULT_WP_ORACLE_LOG_PATH = "workspace/.mantis_wp_oracle.jsonl"
+WP_ORACLE_SCHEMA = "wp-mantis-oracle/v1"
+_WP_ORACLE_MUTATION_EVENTS = frozenset(
+    {
+        "option_updated",
+        "option_added",
+        "role_changed",
+        "file_uploaded",
+        "post_inserted",
+        "post_deleted",
+        "mail_dispatched",
+        "php_fatal_error",
+    }
+)
+_WP_ORACLE_DISPATCH_EVENTS = frozenset({"rest_dispatch", "ajax_dispatch", "sink_reached"})
+
+# The workflow's ``--parallel 1`` setting only controls campaign workers. ADK
+# can still schedule several model tool calls from one reproducer stage at the
+# same time. A per-RunContext asyncio lock is therefore required around the
+# whole dynamic verification transaction, not just around reset(). The
+# threading guard only protects lazy lock creation; it is never held across an
+# await.
+_SANDBOX_LOCK_INIT_GUARD = threading.Lock()
 
 # Reason prefix for "the output was cut before the sentinel could be
 # confirmed". Deliberately distinct from EVIDENCE_ABSENT: absent means the
@@ -109,6 +137,14 @@ _TARGET_UNREACHABLE_RE = re.compile(
 )
 _PY_TRACEBACK_FILE_RE = re.compile(r'^\s*File\s+"([^"]+)",\s+line\s+\d+', re.M)
 _SHELL_SEP_RE = re.compile(r"(?:&&|\|\||[;|])")
+
+_HTTP_RESPONSE_RE = re.compile(r"(?:^|\n)\s*HTTP/\d(?:\.\d)?\s+\d{3}(?:\s|$)", re.I)
+_WP_TARGET_RESPONSE_RE = re.compile(
+    r"(?:wp-json|admin-ajax|wp_posts|wp_options|wp_mail|phpmailer|"
+    r"\"(?:success|entry_id|request_id|post_id)\"\s*:|"
+    r"\b(?:wp_insert_post|wp_update_option|remove_personal_data|export_personal_data)\b)",
+    re.I,
+)
 
 
 def _is_dynamic_eval_syntax_error(text: str) -> bool:
@@ -324,6 +360,119 @@ def _no_evidence(output: str, detail: str) -> Tuple[bool, str]:
     return False, f"EVIDENCE_ABSENT: {detail}"
 
 
+_WP_ORACLE_REAL_STATE_FIELDS = frozenset(
+    {
+        "critical_options_sha256",
+        "user_roles_sha256",
+        "posts_summary",
+        "uploads_manifest_sha256",
+        "uploads_file_count",
+    }
+)
+_WP_CORE_NOISE_OPTIONS = frozenset({"cron", "doing_cron"})
+
+
+def _is_wp_core_noise_option(target_key: str) -> bool:
+    key = str(target_key or "").strip()
+    return (
+        key.startswith("_transient_")
+        or key.startswith("_site_transient_")
+        or key in _WP_CORE_NOISE_OPTIONS
+    )
+
+
+def _verify_wp_oracle_evidence(
+    oracle_content: str,
+    expected_nonce: str,
+    sink_symbol: str = "",
+    observed_state_changes: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[bool, str]:
+    """Channel C: Read-only WordPress runtime oracle verification (fail-closed).
+
+    Requires a per-invocation nonce match against sanitized JSONL emitted by
+    the passive MU-plugin oracle inside the dynamic guest container. When
+    ``sink_symbol`` is specified, a plugin backtrace frame must match it.
+    """
+    nonce = str(expected_nonce or "").strip()
+    if not oracle_content or len(nonce) < 16:
+        return False, ""
+
+    sink = str(sink_symbol or "").strip()
+    has_semantic_state_delta = False
+    for item in (observed_state_changes or []):
+        if not isinstance(item, dict):
+            continue
+        if item.get("section") == "application_state":
+            changed = item.get("changed_fields")
+            if isinstance(changed, list):
+                if any(f in _WP_ORACLE_REAL_STATE_FIELDS for f in changed):
+                    has_semantic_state_delta = True
+            else:
+                has_semantic_state_delta = True
+
+    for raw_line in oracle_content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or rec.get("schema") != WP_ORACLE_SCHEMA:
+            continue
+        rec_nonce = rec.get("nonce")
+        if not isinstance(rec_nonce, str) or not hmac.compare_digest(rec_nonce, nonce):
+            continue
+
+        event_type = str(rec.get("event_type") or rec.get("event") or "").strip()
+        target_key = str(rec.get("target_key") or "").strip()
+        frames: set[str] = set()
+        raw_frames = rec.get("plugin_frames")
+        if isinstance(raw_frames, list):
+            for frame in raw_frames:
+                if isinstance(frame, dict):
+                    sym = str(frame.get("symbol") or "").strip()
+                    if sym:
+                        frames.add(sym)
+        top_sym = str(rec.get("symbol") or "").strip()
+        if top_sym:
+            frames.add(top_sym)
+
+        if event_type in _WP_ORACLE_MUTATION_EVENTS:
+            if event_type in ("option_updated", "option_added") and not frames and _is_wp_core_noise_option(target_key):
+                continue
+            if sink:
+                if _frame_names_sink(frames, sink):
+                    return (
+                        True,
+                        f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' via plugin frame '{sink}'",
+                    )
+            elif frames:
+                return (
+                    True,
+                    f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' with plugin stack frame",
+                )
+            elif has_semantic_state_delta:
+                return (
+                    True,
+                    f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' corroborated by application_state delta",
+                )
+        elif event_type in _WP_ORACLE_DISPATCH_EVENTS:
+            if sink:
+                if _frame_names_sink(frames, sink):
+                    return (
+                        True,
+                        f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' reaching '{sink}'",
+                    )
+            elif frames:
+                return (
+                    True,
+                    f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' with plugin stack frame",
+                )
+
+    return False, ""
+
+
 def check_reached_sink_evidence(
     output: str,
     exit_code: int,
@@ -331,6 +480,9 @@ def check_reached_sink_evidence(
     sentinel_content: str = "",
     expected_nonce: str = "",
     timed_out: bool = False,
+    *,
+    oracle_content: str = "",
+    observed_state_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[bool, str]:
     """Deterministically checks whether reached-sink evidence is present per INV-1 and INV-2 invariants.
 
@@ -379,7 +531,17 @@ def check_reached_sink_evidence(
             return _no_evidence(clean_output, f"crash occurred but no backtrace frame names target sink '{sink_symbol}'")
         return True, "EVIDENCE_PRESENT: sanitizer/crash frame detected in execution output"
 
-    return _no_evidence(clean_output, "no sentinel token or target-produced crash backtrace observed")
+    # Channel C: Read-only WordPress runtime oracle (nonce-correlated MU-plugin JSONL).
+    oracle_ok, oracle_reason = _verify_wp_oracle_evidence(
+        oracle_content=oracle_content,
+        expected_nonce=expected_nonce,
+        sink_symbol=sink_symbol,
+        observed_state_changes=observed_state_changes,
+    )
+    if oracle_ok:
+        return True, oracle_reason
+
+    return _no_evidence(clean_output, "no sentinel token, runtime oracle match, or target-produced crash backtrace observed")
 
 
 def _is_non_repro_node(ctx) -> bool:
@@ -390,16 +552,19 @@ def _is_non_repro_node(ctx) -> bool:
 
 
 def can_write_sandbox_target(ctx: Any, filepath: str = "") -> Tuple[bool, str]:
-    """Permits non-`workspace/` sandbox target writes only from `reproducer` or `patcher`."""
+    """Permits non-workspace target writes only from an explicit patcher stage."""
     if ctx is None:
-        return True, ""
+        return False, (
+            f"Error: Stage context is unavailable; refusing to modify target file '{filepath}'. "
+            "Target edits require an explicit 'patcher' stage."
+        )
     active = str(getattr(ctx, "active_node", "") or "").strip()
-    if not active or active in ("reproducer", "patcher") or active.startswith(("reproducer_", "patcher_")):
+    if active == "patcher" or active.startswith("patcher_"):
         return True, ""
     return (
         False,
         f"Error: Stage '{active}' is not permitted to modify target file '{filepath}'; "
-        "only 'reproducer' and 'patcher' may write outside 'workspace/'. "
+        "only an explicit 'patcher' stage may write outside 'workspace/'. "
         "Store notes and artifacts under 'workspace/'.",
     )
 
@@ -410,6 +575,10 @@ def _note_dynamic_evidence(
     exit_code: int,
     sink_symbol: str = "",
     sentinel_content: str = "",
+    *,
+    expected_nonce: str = "",
+    oracle_content: str = "",
+    observed_state_changes: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """Sets ctx.sandbox_executed IFF reached-sink evidence is actually present.
 
@@ -422,12 +591,13 @@ def _note_dynamic_evidence(
     whose exit code was not 127 -- `echo hi` counted as dynamic execution -- which
     made the evidence tier a statement about shell availability, not about the
     exploit reaching its sink. INV-1 requires reached-sink proof: the sentinel token
-    flushed from inside the target's execution path, or a target-produced sanitizer
-    or crash backtrace. `check_reached_sink_evidence` is the deterministic authority
-    for exactly that question, so the flag is now derived from it and from nothing
-    else. Every site that used to write the flag routes through here, which keeps
-    the tightening un-forkable: a future call site cannot quietly reintroduce the
-    "a command ran at all" standard without bypassing this function by hand.
+    flushed from inside the target's execution path, a target-produced sanitizer
+    or crash backtrace, or a nonce-correlated WordPress runtime oracle match.
+    `check_reached_sink_evidence` is the deterministic authority for exactly that
+    question, so the flag is now derived from it and from nothing else. Every site
+    that used to write the flag routes through here, which keeps the tightening
+    un-forkable: a future call site cannot quietly reintroduce the "a command ran
+    at all" standard without bypassing this function by hand.
 
     FAIL DIRECTION
     --------------
@@ -448,6 +618,9 @@ def _note_dynamic_evidence(
             exit_code=exit_code,
             sink_symbol=sink_symbol,
             sentinel_content=sentinel_content,
+            expected_nonce=expected_nonce,
+            oracle_content=oracle_content,
+            observed_state_changes=observed_state_changes,
         )
         if evidence_present:
             ctx.sandbox_executed = True
@@ -470,6 +643,15 @@ def finding_id_from_sentinel_path(sentinel_path: Optional[str]) -> Optional[int]
     return int(m.group(1)) if m else None
 
 
+_EVIDENCE_STATE_RANK: Dict[str, int] = {
+    "not_attempted": 0,
+    "evidence_absent": 1,
+    "output_observed": 2,
+    "effect_observed": 3,
+    "evidence_present": 4,
+}
+
+
 def _record_finding_evidence(
     ctx,
     finding_id: Optional[int],
@@ -481,6 +663,7 @@ def _record_finding_evidence(
     exit_code: Optional[int] = None,
     output: str = "",
     sentinel_path: str = "",
+    observed_state_changes: Optional[List[Dict[str, str]]] = None,
 ) -> None:
     """Attributes one evidence verdict to one finding on ctx.finding_evidence.
 
@@ -491,7 +674,8 @@ def _record_finding_evidence(
     about, so the stamp can upgrade only those.
 
     Outside the patcher the record is monotonic like the flag: a finding
-    once reproduced is not un-reproduced by a later failed attempt. In the
+    once reproduced (or having observed stronger state/output evidence) is not
+    downgraded by a later failed attempt or weaker diagnostic command. In the
     patcher the LAST re-attack counts: a patch that is re-attacked, fixed
     again and re-attacked again is judged by the final run. A verdict with
     no finding id is left unattributed; it still moves `sandbox_executed`.
@@ -508,11 +692,22 @@ def _record_finding_evidence(
         if entries is None:
             return
         entry = entries.setdefault(key, {"reproduced": False, "reattacked": False,
-                                         "reattack_present": False, "sink_symbol": "", "reason": ""})
-        evidence_state = "evidence_present" if evidence_present else (
-            "not_attempted" if ran is False else "evidence_absent"
+                                         "reattack_present": False, "sink_symbol": "", "reason": "",
+                                         "target_behavior_observed": False,
+                                         "observation_basis": []})
+        safe_output = SecretScrubber.scrub(str(output or ""))[:12000]
+        evidence_state = _evidence_state(
+            evidence_present, ran, observed_state_changes, output=safe_output
         )
-        if getattr(ctx, "active_node", "") == "patcher":
+        target_behavior_observed, observation_basis = _target_behavior_observation(
+            ran=ran,
+            output=safe_output,
+            observed_state_changes=observed_state_changes,
+            evidence_present=evidence_present,
+        )
+        output_sha256 = hashlib.sha256(safe_output.encode("utf-8", "replace")).hexdigest() if safe_output else ""
+        is_patcher = getattr(ctx, "active_node", "") == "patcher"
+        if is_patcher:
             if evidence_present:
                 entry["reattacked"] = True
                 entry["reattack_present"] = True
@@ -537,12 +732,54 @@ def _record_finding_evidence(
                 entry["last_reattack_inconclusive"] = True
         elif evidence_present:
             entry["reproduced"] = True
+        if is_patcher:
+            entry["target_behavior_observed"] = target_behavior_observed
+            entry["observation_basis"] = observation_basis
+        elif target_behavior_observed:
+            # Reproducer observations are monotonic within a run: a later
+            # transport/setup failure must not erase an earlier target response
+            # from the final report.
+            entry["target_behavior_observed"] = True
+            entry["observation_basis"] = sorted(set(
+                list(entry.get("observation_basis") or []) + observation_basis
+            ))
         if sink_symbol:
             entry["sink_symbol"] = str(sink_symbol)
-        entry["reason"] = str(reason or "")
-        entry["evidence_state"] = evidence_state
-        if ran is not None:
-            entry["ran"] = bool(ran)
+
+        prev_state = str(entry.get("evidence_state") or "")
+        prev_rank = _EVIDENCE_STATE_RANK.get(prev_state, -1)
+        new_rank = _EVIDENCE_STATE_RANK.get(evidence_state, 0)
+        preserve_stronger = (not is_patcher) and (prev_rank > new_rank)
+
+        entry["last_attempt_state"] = evidence_state
+        entry["last_attempt_reason"] = str(reason or "")
+
+        if not preserve_stronger:
+            entry["reason"] = str(reason or "")
+            entry["evidence_state"] = evidence_state
+            entry["evidence_present"] = bool(evidence_present)
+            entry["observed_state_changes"] = list(observed_state_changes or [])
+            entry["output_observed"] = bool(safe_output.strip())
+            entry["output_sha256"] = output_sha256
+            entry["output"] = safe_output
+            entry["command"] = str(command or "")[:4000]
+            entry["exit_code"] = exit_code
+            entry["sentinel_path"] = str(sentinel_path or "")
+            if ran is not None:
+                entry["ran"] = bool(ran)
+            elif "ran" not in entry:
+                entry["ran"] = None
+
+        effective_state = str(entry.get("evidence_state") or evidence_state)
+        effective_present = bool(entry.get("evidence_present", evidence_present))
+        effective_ran = entry.get("ran", ran)
+        effective_exit_code = entry.get("exit_code", exit_code)
+        effective_command = str(entry.get("command", str(command or "")[:4000]))
+        effective_output = str(entry.get("output", safe_output))
+        effective_output_observed = bool(entry.get("output_observed", bool(effective_output.strip())))
+        effective_output_sha256 = str(entry.get("output_sha256", output_sha256))
+        effective_sentinel_path = str(entry.get("sentinel_path", str(sentinel_path or "")))
+
         if getattr(ctx, "db_path", "") and getattr(ctx, "run_id", ""):
             from core.database import record_artifact
 
@@ -557,20 +794,31 @@ def _record_finding_evidence(
                     {
                         "finding_id": fid_int,
                         "reproduced": bool(entry.get("reproduced")),
-                        "evidence_state": evidence_state,
-                        "ran": ran,
-                        "exit_code": exit_code,
-                        "command": str(command or "")[:4000],
-                        "output": SecretScrubber.scrub(str(output or ""))[:12000],
-                        "sentinel_path": str(sentinel_path or ""),
+                        "dynamic_confirmed": bool(entry.get("reproduced")),
+                        "evidence_present": effective_present,
+                        "target_behavior_observed": bool(entry.get("target_behavior_observed")),
+                        "observation_basis": list(entry.get("observation_basis") or []),
+                        "evidence_state": effective_state,
+                        "last_attempt_state": entry.get("last_attempt_state", evidence_state),
+                        "last_attempt_reason": entry.get("last_attempt_reason", str(reason or "")),
+                        "ran": effective_ran,
+                        "exit_code": effective_exit_code,
+                        "command": effective_command,
+                        "output": effective_output,
+                        "output_observed": effective_output_observed,
+                        "output_sha256": effective_output_sha256,
+                        "sentinel_path": effective_sentinel_path,
                         "sink_symbol": entry.get("sink_symbol", ""),
                         "reason": entry.get("reason", ""),
+                        "observed_state_changes": entry.get("observed_state_changes", []),
+                        "execution_lock": dict(getattr(ctx, "sandbox_lock_info", {}) or {}),
                     }
                 ),
                 metadata={
                     "resource": res_key,
                     "finding_id": fid_int,
-                    "evidence_state": evidence_state,
+                    "evidence_state": effective_state,
+                    "target_behavior_observed": bool(entry.get("target_behavior_observed")),
                     "snapshot_id": str(getattr(ctx, "snapshot_id", "") or ""),
                 },
             )
@@ -712,6 +960,86 @@ def _has_dynamic_sandbox(ctx: Any) -> bool:
     return type(ctx.sandbox).__name__ not in ("StaticOnlyEnvironment", "StaticOnlySandbox")
 
 
+def _sandbox_transaction_lock(ctx: Any) -> Optional[asyncio.Lock]:
+    """Return the run-scoped lock for dynamic sandbox transactions.
+
+    The lock deliberately lives on ``RunContext`` rather than on the sandbox
+    object. A verification run can use a wrapper or a split-plane environment,
+    while all of its model tasks still need to serialize against the same
+    reset/execute/evidence sequence. Static-only calls also get a lock when a
+    context exists; this keeps the test and logging behavior deterministic and
+    costs nothing because no guest process is involved.
+    """
+    if ctx is None:
+        return None
+    lock = getattr(ctx, "sandbox_evidence_lock", None)
+    if lock is not None:
+        return lock
+    with _SANDBOX_LOCK_INIT_GUARD:
+        lock = getattr(ctx, "sandbox_evidence_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            setattr(ctx, "sandbox_evidence_lock", lock)
+    return lock
+
+
+async def _acquire_sandbox_transaction(ctx: Any) -> tuple[Optional[asyncio.Lock], dict]:
+    """Acquire the run-scoped transaction lock and return audit metadata."""
+    lock = _sandbox_transaction_lock(ctx)
+    if lock is None:
+        return None, {"scope": "none", "serialized": False, "wait_ms": 0.0}
+    was_contended = bool(lock.locked())
+    started = time.monotonic()
+    await lock.acquire()
+    wait_ms = round(max(0.0, time.monotonic() - started) * 1000.0, 3)
+    if was_contended or wait_ms > 0.1:
+        ctx.sandbox_lock_wait_count = int(getattr(ctx, "sandbox_lock_wait_count", 0) or 0) + 1
+        ctx.sandbox_lock_wait_ms = float(getattr(ctx, "sandbox_lock_wait_ms", 0.0) or 0.0) + wait_ms
+    info = {
+        "scope": "run",
+        "serialized": True,
+        "contended": was_contended,
+        "wait_ms": wait_ms,
+    }
+    ctx.sandbox_lock_info = info
+    return lock, info
+
+
+def _release_sandbox_transaction(ctx: Any, lock: Optional[asyncio.Lock]) -> None:
+    if lock is not None and lock.locked():
+        lock.release()
+
+
+def _target_behavior_observation(
+    *,
+    ran: Optional[bool],
+    output: str = "",
+    observed_state_changes: Optional[List[Dict[str, str]]] = None,
+    evidence_present: bool = False,
+) -> tuple[bool, list[str]]:
+    """Classify target-side observations without granting a vulnerability verdict.
+
+    ``dynamic_confirmed`` requires the independent reached-sink gate and is
+    intentionally not derived from this helper. This helper answers the more
+    modest question that the latest PoC produced a target-shaped response or a
+    structured state delta. The output is heuristic by design and is labeled as
+    observation, not proof; a reviewer must still inspect attribution and impact.
+    """
+    if ran is not True:
+        return False, []
+    basis: list[str] = []
+    if observed_state_changes:
+        basis.append("structured_state_delta")
+    text = str(output or "")
+    if _HTTP_RESPONSE_RE.search(text):
+        basis.append("http_response")
+    if _WP_TARGET_RESPONSE_RE.search(text):
+        basis.append("wordpress_response_marker")
+    if evidence_present:
+        basis.append("independent_reached_sink_evidence")
+    return bool(basis), sorted(set(basis))
+
+
 def _guest_file_reader(sandbox: Any):
     """Returns the dynamic-plane file reader for sidecar sentinels (INV-1/INV-4).
 
@@ -754,6 +1082,61 @@ async def _reset_environment_for_finding(ctx: Any, finding_id: Optional[int]) ->
             "finding_id": finding_id,
             "error": SecretScrubber.scrub(str(exc)),
         }
+
+
+def _observed_state_changes(before: Any, after: Any) -> List[Dict[str, Any]]:
+    """Compare trusted structured state probes without persisting raw values.
+
+    Only database and explicit application_state sections count. Healthchecks,
+    filesystem manifests, labels, and arbitrary command output are excluded.
+    These changes are telemetry, never reached-sink proof on their own.
+    """
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return []
+    changes: List[Dict[str, Any]] = []
+    for key in ("database", "application_state"):
+        old = before.get(key)
+        new = after.get(key)
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            continue
+        if old.get("status") in ("unknown", "error") or new.get("status") in ("unknown", "error"):
+            continue
+        old_text = json.dumps(old, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+        new_text = json.dumps(new, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+        if old_text != new_text:
+            item: Dict[str, Any] = {
+                "section": key,
+                "before_sha256": hashlib.sha256(old_text.encode("utf-8", "replace")).hexdigest(),
+                "after_sha256": hashlib.sha256(new_text.encode("utf-8", "replace")).hexdigest(),
+            }
+            if key == "application_state":
+                changed_fields = sorted(
+                    field
+                    for field in set(old.keys()) | set(new.keys())
+                    if json.dumps(old.get(field), ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+                    != json.dumps(new.get(field), ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+                )
+                item["changed_fields"] = changed_fields
+            changes.append(item)
+    return changes
+
+
+def _evidence_state(
+    evidence_present: bool,
+    ran: Optional[bool],
+    observed_changes: Optional[List[Dict[str, str]]] = None,
+    *,
+    output: str = "",
+) -> str:
+    if evidence_present:
+        return "evidence_present"
+    if ran is False:
+        return "not_attempted"
+    if ran is True and observed_changes:
+        return "effect_observed"
+    if ran is True and str(output or "").strip():
+        return "output_observed"
+    return "evidence_absent"
 
 
 def _note_bare_sandbox_evidence(ctx: Any, output: str, exit_code: int) -> None:
@@ -887,28 +1270,38 @@ async def _run_sandbox_internal(command: str, *, note_evidence: bool = True) -> 
 
 
 async def run_sandbox(command: str) -> str:
-    """Executes a command securely inside the configured sandbox. Use this to compile or run the reproduction script."""
+    """Execute a command under the same run-scoped sandbox transaction lock.
+
+    Bare commands are commonly used to prepare a PoC. If they run while a
+    sibling finding is resetting the guest, the preparation command can see a
+    half-restored WordPress tree. Serializing it with evidence runs prevents
+    that race while preserving the existing rule that bare output is not proof.
+    """
     ctx = current_run_context.get()
-    before = await _capture_environment_state(ctx, "before")
-    out, _timed_out = await _run_sandbox_internal(command)
-    after = await _capture_environment_state(ctx, "after")
+    lock, lock_info = await _acquire_sandbox_transaction(ctx)
     try:
-        from core.trace import record_tool_trace
-        record_tool_trace(
-            ctx,
-            node=getattr(ctx, "active_node", "") if ctx else "",
-            tool="run_sandbox",
-            args={"command": str(command)[:4000]},
-            before=before,
-            after=after,
-            response=out,
-        )
-    except Exception:
-        pass
-    return out
+        before = await _capture_environment_state(ctx, "before")
+        out, _timed_out = await _run_sandbox_internal(command)
+        after = await _capture_environment_state(ctx, "after")
+        try:
+            from core.trace import record_tool_trace
+            record_tool_trace(
+                ctx,
+                node=getattr(ctx, "active_node", "") if ctx else "",
+                tool="run_sandbox",
+                args={"command": str(command)[:4000]},
+                before=before,
+                after=after,
+                response={"output": out, "execution_lock": lock_info},
+            )
+        except Exception:
+            pass
+        return out
+    finally:
+        _release_sandbox_transaction(ctx, lock)
 
 
-async def run_sandbox_with_evidence(
+async def _run_sandbox_with_evidence_unlocked(
     command: str,
     sentinel_path: Optional[str] = None,
     sink_symbol: str = "",
@@ -928,6 +1321,22 @@ async def run_sandbox_with_evidence(
         except (TypeError, ValueError):
             finding_id = finding_id_from_sentinel_path(sentinel_path)
 
+    ctx_pre = current_run_context.get()
+    required_finding_id = getattr(ctx_pre, "verification_finding_id", None)
+    if required_finding_id is not None and finding_id != int(required_finding_id):
+        return {
+            "success": False,
+            "finding_id": finding_id,
+            "evidence_present": False,
+            "evidence_state": "not_attempted",
+            "evidence_reason": (
+                f"This verification campaign is scoped to finding #{int(required_finding_id)}; "
+                "a different or missing finding_id was refused."
+            ),
+            "exit_code": None,
+            "ran": False,
+        }
+
     if not sentinel_path:
         sentinel_path = (
             f"sentinel_{finding_id}"
@@ -935,9 +1344,65 @@ async def run_sandbox_with_evidence(
             else DEFAULT_UNATTRIBUTED_SENTINEL_PATH
         )
 
-    nonce = secrets.token_hex(16)
     ctx_pre = current_run_context.get()
+    if bool(getattr(ctx_pre, "wordpress_audit_profile", False)) and finding_id is None:
+        return {
+            "success": False,
+            "finding_id": None,
+            "evidence_present": False,
+            "evidence_state": "not_attempted",
+            "evidence_reason": (
+                "WP-Mantis requires a finding_id (or sentinel_<id>) so sandbox output and state changes "
+                "can be attributed to a specific candidate. Patchstack reportability is not checked here."
+            ),
+            "exit_code": None,
+        }
+
+    nonce = secrets.token_hex(16)
     reset_info = await _reset_environment_for_finding(ctx_pre, finding_id)
+    reset_mode = str(reset_info.get("mode") or "") if isinstance(reset_info, dict) else ""
+    wp_dynamic_requires_reset = (
+        bool(getattr(ctx_pre, "wordpress_audit_profile", False))
+        and _has_dynamic_sandbox(ctx_pre)
+        and str(getattr(ctx_pre, "active_node", "") or "") != "patcher"
+    )
+    if wp_dynamic_requires_reset and reset_mode != "full-reset-command":
+        reason = (
+            "Dynamic PoC was not run because WP-Mantis requires a successful full reset before each finding; "
+            f"reset result was '{reset_mode or 'unavailable'}'. Configure and verify reset_cmd/reset_argv first."
+        )
+        _record_finding_evidence(
+            ctx_pre, finding_id, False, reason, sink_symbol=sink_symbol, ran=False,
+            command=command, exit_code=None, output="", sentinel_path=str(sentinel_path or ""),
+        )
+        try:
+            from core.trace import record_tool_trace
+            record_tool_trace(
+                ctx_pre,
+                node=getattr(ctx_pre, "active_node", "") if ctx_pre else "",
+                tool="run_sandbox_with_evidence",
+                args={"command": str(command)[:4000], "finding_id": finding_id, "sentinel_path": sentinel_path},
+                before={"reset": reset_info},
+                after={"execution": "blocked_before_poc"},
+                response={"exit_code": None, "evidence_present": False, "evidence_state": "not_attempted", "evidence_reason": reason},
+                finding_id=finding_id,
+            )
+        except Exception:
+            pass
+        return {
+            "raw": "",
+            "exit_code": None,
+            "output": "",
+            "success": False,
+            "evidence_present": False,
+            "evidence_state": "not_attempted",
+            "evidence_reason": reason,
+            "ran": False,
+            "inconclusive": True,
+            "finding_id": finding_id,
+            "reset": reset_info,
+            "scaffold_files_kept": [],
+        }
     before_state = await _capture_environment_state(ctx_pre, "before")
     if sentinel_path:
         # A sentinel left by an earlier attempt must not satisfy this one. But
@@ -960,6 +1425,7 @@ async def run_sandbox_with_evidence(
             {
                 "MANTIS_SENTINEL_FILE": str(sentinel_path),
                 "MANTIS_SENTINEL_NONCE": nonce,
+                "WP_MANTIS_ORACLE_LOG": DEFAULT_WP_ORACLE_LOG_PATH,
                 "RUST_BACKTRACE": "1",
             }
         )
@@ -976,27 +1442,39 @@ async def run_sandbox_with_evidence(
         except (ValueError, IndexError):
             exit_code = 127
 
+    ctx_now = current_run_context.get()
     sentinel_content = ""
     sentinel_read_error: Optional[str] = None
     if sentinel_path:
-        ctx = current_run_context.get()
         # SECURITY (INV-1/INV-4): the sentinel is read ONLY from inside a dynamic
         # guest sandbox. StaticOnlyEnvironment reads from the host target checkout,
         # which would allow a target file containing the sentinel token to satisfy
         # reached-sink evidence without any dynamic execution.
-        if _has_dynamic_sandbox(ctx):
+        if _has_dynamic_sandbox(ctx_now):
             try:
-                content_bytes = await _guest_file_reader(ctx.sandbox)(Path(sentinel_path))
+                content_bytes = await _guest_file_reader(ctx_now.sandbox)(Path(sentinel_path))
                 sentinel_content = content_bytes.decode("utf-8", errors="replace")
             except FileNotFoundError:
                 pass
             except Exception as exc:
                 sentinel_read_error = SecretScrubber.scrub(str(exc))
 
-    # Evaluate Channel-A (stdout/stderr token) and Channel-B (sanitizer/crash proof)
-    # even when the sidecar sentinel file could not be read (`r4-sentinel-error-overrides-crash`):
-    # positive crash/stdout proof must survive a sentinel read glitch in BOTH `reproducer`
-    # (never hide valid ASan proof) and `patcher` (fail-closed: bypass beats read error).
+    after_state = await _capture_environment_state(ctx_now, "after")
+    observed_changes = _observed_state_changes(before_state, after_state)
+
+    # Channel C (INV-1/INV-4): read optional WordPress runtime oracle JSONL ONLY from
+    # inside a dynamic guest sandbox; absent/unreadable oracle logs never fail a run.
+    oracle_content = ""
+    if _has_dynamic_sandbox(ctx_now):
+        try:
+            oracle_bytes = await _guest_file_reader(ctx_now.sandbox)(Path(DEFAULT_WP_ORACLE_LOG_PATH))
+            oracle_content = oracle_bytes.decode("utf-8", errors="replace")
+        except Exception:
+            pass
+
+    # Evaluate Channel-A (sidecar sentinel), Channel-B (sanitizer/crash proof), and
+    # Channel-C (nonce-correlated WordPress runtime oracle) even when the sidecar
+    # sentinel file could not be read (`r4-sentinel-error-overrides-crash`).
     evidence_present, reason = check_reached_sink_evidence(
         output=output,
         exit_code=exit_code,
@@ -1004,6 +1482,8 @@ async def run_sandbox_with_evidence(
         sentinel_content=sentinel_content,
         expected_nonce=nonce,
         timed_out=timed_out,
+        oracle_content=oracle_content,
+        observed_state_changes=observed_changes,
     )
     if sentinel_read_error is not None:
         if evidence_present:
@@ -1017,22 +1497,20 @@ async def run_sandbox_with_evidence(
                 f"from guest sandbox ({sentinel_read_error}) (inconclusive)"
             )
 
-    # This wrapper sees a channel the inner run_sandbox cannot: the sidecar sentinel
-    # file, read from inside the sandbox above. A PoC whose sentinel reached the file
-    # but never stdout is real reached-sink proof, so the verdict computed here --
-    # with every channel populated -- is fed into the same chokepoint the inner call
-    # used. The chokepoint is monotonic and positive-only, so a stricter negative
-    # here (e.g. a crash that failed to name the requested sink) never erases
-    # evidence an earlier verified execution already established.
+    # This wrapper sees channels the inner run_sandbox cannot: the sidecar sentinel
+    # file and the guest runtime oracle log. The verdict computed here -- with every
+    # channel populated -- is fed into the same chokepoint the inner call used.
     if evidence_present:
         _note_dynamic_evidence(
-            current_run_context.get(),
+            ctx_now,
             output,
             exit_code,
             sink_symbol=sink_symbol,
             sentinel_content=sentinel_content,
+            expected_nonce=nonce,
+            oracle_content=oracle_content,
+            observed_state_changes=observed_changes,
         )
-    ctx_now = current_run_context.get()
     inconclusive_flag = False
     if evidence_present:
         ran_flag = True
@@ -1088,6 +1566,17 @@ async def run_sandbox_with_evidence(
                     else "EVIDENCE_ABSENT: no patch applied in patcher stage before re-attack "
                     "(apply edits via apply_patch or write_file, not run_sandbox)"
                 )
+    if observed_changes and not evidence_present:
+        sections = ", ".join(item["section"] for item in observed_changes)
+        reason = (
+            f"{reason} Structured state probe observed a change in {sections}; "
+            "this is effect telemetry, not reached-sink proof or dynamic confirmation."
+        ).strip()
+    elif not evidence_present and ran_flag and str(output or "").strip():
+        reason = (
+            f"{reason} Command output was captured, but it did not satisfy the independent "
+            "reached-sink evidence check; output alone is not dynamic confirmation."
+        ).strip()
 
     # Which finding this verdict was about -- present or absent, both are
     # recorded: an absent re-attack is what verifies a patch. Whether the
@@ -1104,8 +1593,17 @@ async def run_sandbox_with_evidence(
         exit_code=exit_code,
         output=output,
         sentinel_path=str(sentinel_path or ""),
+        observed_state_changes=observed_changes,
     )
-    after_state = await _capture_environment_state(ctx_now, "after")
+    recorded_evidence_state = _evidence_state(
+        evidence_present, ran_flag, observed_changes, output=output
+    )
+    target_behavior_observed, observation_basis = _target_behavior_observation(
+        ran=ran_flag,
+        output=output,
+        observed_state_changes=observed_changes,
+        evidence_present=evidence_present,
+    )
     try:
         from core.trace import record_tool_trace
         record_tool_trace(
@@ -1118,7 +1616,11 @@ async def run_sandbox_with_evidence(
             response={
                 "exit_code": exit_code,
                 "evidence_present": evidence_present,
-                "evidence_state": "evidence_present" if evidence_present else ("not_attempted" if not ran_flag else "evidence_absent"),
+                "evidence_state": recorded_evidence_state,
+                "target_behavior_observed": target_behavior_observed,
+                "observation_basis": observation_basis,
+                "output_observed": bool(str(output or "").strip()),
+                "observed_state_changes": observed_changes,
                 "evidence_reason": reason,
             },
             finding_id=finding_id,
@@ -1134,12 +1636,47 @@ async def run_sandbox_with_evidence(
         "exit_code": exit_code,
         "output": output,
         "evidence_present": evidence_present,
+        "evidence_state": recorded_evidence_state,
+        "target_behavior_observed": target_behavior_observed,
+        "observation_basis": observation_basis,
+        "output_observed": bool(str(output or "").strip()),
         "evidence_reason": reason,
+        "observed_state_changes": observed_changes,
         "ran": ran_flag,
         "inconclusive": inconclusive_flag,
         "finding_id": finding_id,
         "scaffold_files_kept": scaffold,
     }
+
+
+async def run_sandbox_with_evidence(
+    command: str,
+    sentinel_path: Optional[str] = None,
+    sink_symbol: str = "",
+    finding_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Run one complete dynamic verification transaction serially per run.
+
+    The lock covers reset, stale-sentinel cleanup, PoC execution, sidecar read,
+    state probes, and evidence-ledger persistence. Without this boundary two
+    model tasks could reset the same WordPress container while the other task's
+    request was still in flight, producing the misleading ``reset-failed`` /
+    missing-file pattern seen in the WeForms run.
+    """
+    ctx = current_run_context.get()
+    lock, lock_info = await _acquire_sandbox_transaction(ctx)
+    try:
+        result = await _run_sandbox_with_evidence_unlocked(
+            command,
+            sentinel_path=sentinel_path,
+            sink_symbol=sink_symbol,
+            finding_id=finding_id,
+        )
+        if isinstance(result, dict):
+            result["execution_lock"] = dict(lock_info)
+        return result
+    finally:
+        _release_sandbox_transaction(ctx, lock)
 
 
 async def _keep_poc_scaffold(ctx, finding_id: int) -> List[str]:

@@ -19,7 +19,7 @@ MODEL_RETURNED_NO_CONTENT and the campaign is marked failed over one empty
 sample. The model layer now catches that turn before ADK sees it, meters its
 usage against the run budget, and sends it back through the same backoff
 loop as a rate limit. Past the patience window the empty turn is passed on
-unchanged. Streaming is left alone.
+as a harness note. The workflow remains incomplete and exits with a failure.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 _REF_ROOT = Path(__file__).resolve().parent.parent
@@ -48,6 +49,7 @@ from google.genai import types  # noqa: E402
 from core.budget import BudgetConfig, BudgetController, BudgetExceededError  # noqa: E402
 from core import config as C  # noqa: E402
 from core.config import (  # noqa: E402
+    MALFORMED_TOOL_CALL_FINAL_TEXT,
     MantisEmptyResponseError,
     ResilientLiteLlm,
     is_empty_stop_response,
@@ -83,6 +85,14 @@ def good(text: str = "done", total: int = 500, partial: bool = False) -> LlmResp
         content=types.Content(role="model", parts=[types.Part.from_text(text=text)]),
         finish_reason=types.FinishReason.STOP,
         partial=partial,
+        usage_metadata=_usage(total),
+    )
+
+
+def malformed_tool_call(total: int = 800) -> LlmResponse:
+    return LlmResponse(
+        content=types.Content(role="model", parts=[]),
+        finish_reason="MALFORMED_FUNCTION_CALL",
         usage_metadata=_usage(total),
     )
 
@@ -156,7 +166,7 @@ class EmptyTurnRetryTest(unittest.TestCase):
         self.assertEqual(controller.llm_calls, 2)
         self.assertEqual(err.count("[LLM RETRY]"), 2)
         self.assertIn("returned no content", err)
-        self.assertNotIn("ending the stage's turn", err)
+        self.assertNotIn("stage marked incomplete", err)
         # The first retry re-sends the request as it was; from the second
         # empty turn it carries the nudge, appended, once.
         nudges = [p.text for c in self.request.contents for p in (c.parts or []) if p.text == C.EMPTY_TURN_NUDGE]
@@ -166,9 +176,11 @@ class EmptyTurnRetryTest(unittest.TestCase):
     def test_out_of_patience_ends_the_stage_with_a_note(self):
         """Measured: a model that ended its turn silently after saving its
         findings had its campaign marked failed and re-run on every resume.
-        The stage now ends on a harness note instead of an empty turn, so
-        ADK sees a completed turn and the campaign completes."""
+        ADK sees a final harness response, while the run ledger marks the
+        stage incomplete instead of declaring the campaign complete."""
         self.with_budget()
+        ctx = current_run_context.get()
+        ctx.active_node = "threat_modeler"
         with mock.patch.dict(os.environ, {"MANTIS_LLM_MAX_PATIENCE_SECONDS": "0"}):
             upstream = ScriptedUpstream([[empty()], [good()]])
             out, err = self.run_turn(upstream)
@@ -177,7 +189,8 @@ class EmptyTurnRetryTest(unittest.TestCase):
         self.assertFalse(is_empty_stop_response(out[0]), "ADK gets a completed turn, not MODEL_RETURNED_NO_CONTENT")
         self.assertEqual(out[0].content.parts[0].text, C.EMPTY_TURN_FINAL_TEXT)
         self.assertIsNone(getattr(out[0], "error_code", None))
-        self.assertIn("ending the stage's turn with its recorded work in place", err)
+        self.assertIn("stage marked incomplete", err)
+        self.assertTrue(ctx.stage_incomplete_reasons["threat_modeler"])
 
     def test_a_verdict_stage_ends_on_its_fail_closed_verdict(self):
         from core.schemas import ReproVerdict
@@ -199,7 +212,7 @@ class EmptyTurnRetryTest(unittest.TestCase):
             out, err = self.run_turn(upstream)
         self.assertEqual(len(upstream.seen), 3, "three empty turns, then the stage ends")
         self.assertEqual(out[0].content.parts[0].text, C.EMPTY_TURN_FINAL_TEXT)
-        self.assertIn("3 empty turn(s) in a row on this request (cap 3); ending the stage's turn", err)
+        self.assertIn("3 empty turn(s) in a row on this request (cap 3); stage marked incomplete", err)
         self.assertEqual(controller.accumulated_tokens, 3000, "every empty turn was billed, so every one is charged")
         self.assertEqual(err.count("[LLM RETRY] Transient error"), 2, "two backoffs, not three")
         self.assertEqual(controller.spend_snapshot()["requests"]["empty_turn_ends"], 1)
@@ -222,6 +235,94 @@ class EmptyTurnRetryTest(unittest.TestCase):
         out, _err = self.run_turn(upstream)
         self.assertEqual(len(out), 1)
         self.assertEqual(len(upstream.seen), 2)
+
+    def test_malformed_tool_call_retries_once_as_non_streaming_and_recovers(self):
+        ctx = RunContext(jail_dir="", db_path="", active_node="planner")
+        token = current_run_context.set(ctx)
+        try:
+            upstream = ScriptedUpstream([[malformed_tool_call()], [good()]])
+            out, _err = self.run_turn(upstream, stream=True)
+            self.assertEqual([r.content.parts[0].text for r in out], ["done"])
+            self.assertEqual(upstream.seen, [True, False])
+            self.assertEqual(ctx.stage_incomplete_reasons.get("planner", []), [])
+        finally:
+            current_run_context.reset(token)
+
+    def test_thought_only_stop_before_malformed_tool_call_gets_bounded_repair(self):
+        """A provider may emit an empty thought-only STOP before reporting
+        that the same streamed turn's tool-call arguments were malformed.
+        The empty fragment must not be committed to ADK as a completed turn,
+        or it prevents the existing bounded non-stream retry from running."""
+        ctx = RunContext(jail_dir="", db_path="", active_node="threat_modeler")
+        controller = BudgetController(BudgetConfig(), run_id="r")
+        ctx.budget_controller = controller
+        token = current_run_context.set(ctx)
+        try:
+            thought_only_stop = LlmResponse(
+                content=types.Content(
+                    role="model", parts=[types.Part(text="Analyzing", thought=True)]
+                ),
+                finish_reason=types.FinishReason.STOP,
+                usage_metadata=_usage(300),
+            )
+            upstream = ScriptedUpstream([
+                [thought_only_stop, malformed_tool_call(800)],
+                [malformed_tool_call(800)],
+                [good("stage recovered")],
+            ])
+            out, _err = self.run_turn(upstream, stream=True)
+            self.assertEqual(upstream.seen, [True, False, False])
+            self.assertEqual([r.content.parts[0].text for r in out], ["stage recovered"])
+            self.assertEqual(ctx.stage_incomplete_reasons.get("threat_modeler", []), [])
+            self.assertEqual(controller.accumulated_tokens, 1900)
+        finally:
+            current_run_context.reset(token)
+
+    def test_repeated_malformed_tool_call_marks_stage_incomplete(self):
+        ctx = RunContext(jail_dir="", db_path="", active_node="architect")
+        token = current_run_context.set(ctx)
+        try:
+            upstream = ScriptedUpstream([
+                [malformed_tool_call()],
+                [malformed_tool_call()],
+                [malformed_tool_call()],
+            ])
+            out, _err = self.run_turn(upstream, stream=True)
+            self.assertEqual(upstream.seen, [True, False, False])
+            self.assertTrue(ctx.stage_incomplete_reasons["architect"])
+            reason = ctx.stage_incomplete_reasons["architect"][0]
+            self.assertIn("malformed function-call arguments", reason)
+            self.assertIn("2 bounded non-stream retries", reason)
+            self.assertEqual(len(out), 1)
+            self.assertEqual(out[0].content.parts[0].text, MALFORMED_TOOL_CALL_FINAL_TEXT)
+            self.assertIsNone(getattr(out[0], "error_code", None))
+        finally:
+            current_run_context.reset(token)
+
+    def test_exhausted_malformed_call_routes_verdict_and_keeps_incomplete_marker(self):
+        from core.schemas import ReviewVerdict
+
+        ctx = RunContext(jail_dir="", db_path="", active_node="reviewer")
+        token = current_run_context.set(ctx)
+        try:
+            self.request.append_tools([
+                __import__(
+                    "google.adk.tools.set_model_response_tool",
+                    fromlist=["SetModelResponseTool"],
+                ).SetModelResponseTool(ReviewVerdict)
+            ])
+            upstream = ScriptedUpstream([
+                [malformed_tool_call()],
+                [malformed_tool_call()],
+                [malformed_tool_call()],
+            ])
+            out, _err = self.run_turn(upstream, stream=True)
+            self.assertEqual(upstream.seen, [True, False, False])
+            self.assertEqual(len(out), 1)
+            self.assertIn('"route": "false_positive"', out[0].content.parts[0].text)
+            self.assertTrue(ctx.stage_incomplete_reasons["reviewer"])
+        finally:
+            current_run_context.reset(token)
 
     def test_streaming_is_left_alone(self):
         self.with_budget()
@@ -309,6 +410,100 @@ class EmptyTurnRetryTest(unittest.TestCase):
         self.assertEqual([r.content.parts[0].text for r in out], ["chunk", "done"])
         self.assertEqual(len(upstream.seen), 2)
         self.assertIn("[LLM RETRY]", err)
+
+
+class StageCompletionTest(unittest.TestCase):
+    """Completion is tracked even when transcript export is disabled."""
+
+    def drive(self, *, incomplete=False, transcript=False, recover=False, interrupt=False):
+        import main as M
+
+        ctx = RunContext(jail_dir="", db_path="")
+        rows = []
+        writer = SimpleNamespace(write=lambda batch: rows.extend(batch)) if transcript else None
+
+        def event(node, error=None):
+            return SimpleNamespace(
+                node_info=SimpleNamespace(path="workflow/" + node),
+                content=types.Content(role="model", parts=[types.Part.from_text(text="done")]),
+                partial=False, actions=None, error_code=error, usage_metadata=None,
+            )
+
+        class Runner:
+            agent = None
+
+            async def run_async(self, **kwargs):
+                if incomplete:
+                    ctx.stage_incomplete_reasons["planner"] = ["No usable model output"]
+                yield event("planner", error="MODEL_RETURNED_NO_CONTENT" if recover else None)
+                if recover:
+                    yield event("planner")
+                if interrupt:
+                    raise RuntimeError("Test workflow interruption")
+                yield event("reporter")
+
+        token = current_run_context.set(ctx)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                task = M._drive_campaign(
+                    Runner(), "s", None, None, filepath="a.py", run_id="r", db_path="",
+                    status_map=None, budget_controller=None, transcript=writer,
+                )
+                if interrupt:
+                    with self.assertRaisesRegex(RuntimeError, "Test workflow interruption"):
+                        asyncio.run(task)
+                    failed = True
+                else:
+                    failed = asyncio.run(task)
+        finally:
+            current_run_context.reset(token)
+        return failed, ctx, rows
+
+    def test_incomplete_stage_fails_without_transcript(self):
+        failed, ctx, _ = self.drive(incomplete=True)
+        self.assertTrue(failed)
+        self.assertEqual(ctx.incomplete_stages, ["planner"])
+        self.assertEqual(ctx.stage_incomplete_reasons["planner"], [])
+
+    def test_later_completed_stage_preserves_earlier_gap(self):
+        failed, ctx, rows = self.drive(incomplete=True, transcript=True)
+        self.assertTrue(failed)
+        exits = {row["node"]: row["completion"] for row in rows if row["type"] == "stage_exit"}
+        self.assertEqual(exits, {"planner": "incomplete", "reporter": "completed"})
+        self.assertTrue(all(row["completion"] == "running" for row in rows if row["type"] == "stage_enter"))
+        self.assertEqual(ctx.incomplete_stages, ["planner"])
+
+    def test_successful_workflow_has_no_completion_gaps(self):
+        failed, ctx, _ = self.drive()
+        self.assertFalse(failed)
+        self.assertEqual(ctx.incomplete_stages, [])
+
+    def test_error_recovered_in_same_visit_does_not_fail_workflow(self):
+        failed, ctx, rows = self.drive(recover=True, transcript=True)
+        self.assertFalse(failed)
+        self.assertEqual(ctx.incomplete_stages, [])
+        exits = [row for row in rows if row["type"] == "stage_exit"]
+        self.assertTrue(all(row["completion"] == "completed" for row in exits))
+
+    def test_interruption_keeps_exception_and_marks_last_stage_incomplete(self):
+        _, ctx, rows = self.drive(interrupt=True, transcript=True)
+        self.assertEqual(ctx.incomplete_stages, ["planner"])
+        exit_row = next(row for row in rows if row["type"] == "stage_exit")
+        self.assertEqual(exit_row["completion"], "incomplete")
+        self.assertIn("interrupted", exit_row["incomplete_reasons"][0])
+
+    def test_legacy_stage_exit_has_unknown_completion(self):
+        from core.report_export import _run_timeline, _timeline_summary
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td, "legacy.jsonl")
+            path.write_text(json.dumps({
+                "run_id": "r", "type": "stage_exit", "node": "planner", "stage_id": "old-visit",
+            }) + "\n")
+            timeline, info = _run_timeline(str(path), "r")
+        summary = "\n".join(_timeline_summary(timeline, info))
+        self.assertIn("| unknown |", summary)
+        self.assertNotIn("| completed |", summary)
 
 
 class _EmptyTurnServer:
@@ -417,23 +612,49 @@ class EndToEndTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_past_patience_the_campaign_completes_and_every_turn_is_charged(self):
+    def test_past_patience_the_campaign_fails_and_every_turn_is_charged(self):
         """A model that answers every prompt with nothing: the stages end on
-        the harness note, the campaign completes (no MODEL_RETURNED_NO_CONTENT,
-        no failed row for --resume to re-run), and nothing is credited as
-        examined, since no code was read."""
-        code, out = self.run_main(2)
+        an incomplete harness note, ADK receives no MODEL_RETURNED_NO_CONTENT,
+        but the audit report must not claim that those stages finished. No code
+        is credited as examined, since no source was read."""
+        transcript_path = os.path.join(self.tmp, "transcript.jsonl")
+        spend_path = os.path.join(self.tmp, "spend.json")
+        sarif_path = os.path.join(self.tmp, "results.sarif")
+        wf = json.loads(Path(_REF_ROOT, "workflow.json").read_text())
+        wf["config"]["sarif_output"] = sarif_path
+        wf_path = os.path.join(self.tmp, "wf.json")
+        Path(wf_path).write_text(json.dumps(wf))
+        code, out = self.run_main(
+            2, "--workflow", wf_path, "--transcript-out", transcript_path, "--spend-report", spend_path,
+        )
         self.assertIn("[MantisEmptyResponseError: The model returned no content", out)
-        self.assertIn("ending the stage's turn with its recorded work in place", out)
+        self.assertIn("stage marked incomplete", out)
+        self.assertIn("INCOMPLETE: the model returned no usable content", out)
         self.assertNotIn("[EVENT ERROR MODEL_RETURNED_NO_CONTENT]", out, "a completed turn, not an error event")
         self.assertNotIn("BUDGET PAUSE", out)
-        self.assertEqual(code, 0, out[-2000:])
+        self.assertEqual(code, 1, out[-2000:])
+        self.assertIn("[WORKFLOW INCOMPLETE]", out)
+        self.assertNotIn("Pipeline Execution Completed", out)
         rows = self.ledger()
         self.assertEqual(len(rows), 1, out[-2000:])
         tokens, calls, meta = rows[0]
         parsed_meta = json.loads(meta)
-        self.assertEqual(parsed_meta.get("failed"), False, "not a failure: nothing for --resume to re-run")
-        self.assertEqual(parsed_meta.get("unexamined"), True, "coverage guard records unexamined so uncovered_files and --retry-unexamined know")
+        self.assertTrue(parsed_meta.get("failed"), "a stage with no usable output is a workflow failure")
+        self.assertTrue(parsed_meta.get("unexamined"))
+        self.assertTrue({"explorer", "researcher"}.issubset(parsed_meta["incomplete_stages"]))
+        spend = json.loads(Path(spend_path).read_text())
+        self.assertEqual(spend["exit_code"], 1)
+        self.assertEqual(spend["campaigns"][0]["status"], "incomplete")
+        self.assertEqual(spend["campaigns"][0]["incomplete_stages"], parsed_meta["incomplete_stages"])
+        sarif = json.loads(Path(sarif_path).read_text())
+        self.assertTrue(sarif["runs"][0]["properties"]["partial"])
+        summary = Path(self.tmp, "review-packet.md").read_text().split("## 状态来源")[0]
+        self.assertIn("完成状态", summary)
+        self.assertIn("| incomplete |", summary)
+        import sqlite3
+        with sqlite3.connect(self.db) as conn:
+            run_meta = json.loads(conn.execute("SELECT metadata_json FROM runs").fetchone()[0])
+        self.assertFalse(run_meta.get("finalized", False))
         from core.cost import uncovered_files
         self.assertEqual(uncovered_files(self.db, [self.target]), [self.target],
                          "unexamined campaign does not stamp target as covered for future auto runs")
@@ -442,6 +663,22 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual((tokens, calls), (1000 * self.server.requests, self.server.requests),
                          "every request the server saw is on the ledger: swallowed turns charged, none twice")
         self.assertIn("stage(s) ended on empty model turns", out)
+        with open(transcript_path, encoding="utf-8") as handle:
+            transcript_rows = [json.loads(line) for line in handle if line.strip()]
+        incomplete_exits = {
+            row.get("node") for row in transcript_rows
+            if row.get("type") == "stage_exit" and row.get("completion") == "incomplete"
+        }
+        self.assertTrue({"explorer", "researcher"}.issubset(incomplete_exits), incomplete_exits)
+
+    def test_empty_model_fails_without_transcript_export(self):
+        spend_path = os.path.join(self.tmp, "spend.json")
+        code, out = self.run_main(2, "--spend-report", spend_path)
+        self.assertEqual(code, 1, out[-2000:])
+        self.assertIn("[WORKFLOW INCOMPLETE]", out)
+        spend = json.loads(Path(spend_path).read_text())
+        self.assertEqual(spend["campaigns"][0]["status"], "incomplete")
+        self.assertIn("researcher", spend["campaigns"][0]["incomplete_stages"])
 
     def test_the_token_budget_pauses_the_run_before_patience_does(self):
         wf = json.loads(Path(_REF_ROOT, "workflow.json").read_text())

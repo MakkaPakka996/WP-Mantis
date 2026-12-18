@@ -207,6 +207,26 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--verify-manifest",
+        type=str,
+        default="",
+        metavar="JSON",
+        help=(
+            "Start an independent WP-Mantis dynamic verification run from a completed "
+            "static candidate manifest; requires a remote sandbox with reset_cmd/reset_argv."
+        ),
+    )
+    parser.add_argument(
+        "--verification-source-db",
+        type=str,
+        default="",
+        metavar="DB",
+        help=(
+            "Static knowledge.db containing the findings referenced by --verify-manifest. "
+            "The dynamic run still writes to --db, so the two databases stay isolated."
+        ),
+    )
+    parser.add_argument(
         "--no-budget",
         action="store_true",
         help=(
@@ -560,6 +580,8 @@ def run_launch(
     max_input_tokens: Optional[int] = None,
     no_memory: bool = False,
     intra_run_learning: bool = False,
+    verification_manifest_path: str = "",
+    verification_source_db_path: str = "",
 ) -> int:
     """Core launch workflow: auto-configures, preflights, and executes the Mantis pipeline."""
     if flex:
@@ -584,6 +606,9 @@ def run_launch(
     if target_path is None:
         print(f"❌ Error: {target_err}", file=sys.stderr)
         return 1
+    if verification_manifest_path and (resume_run_id or objective):
+        print("❌ --verify-manifest starts a new run and cannot be combined with --resume or --objective.", file=sys.stderr)
+        return EXIT_USAGE
 
     cli_budget_overrides: dict[str, Any] = {}
     try:
@@ -616,7 +641,7 @@ def run_launch(
         cfg = wf_data.get("config", {})
         overrides = {}
         if sandbox:
-            overrides["sandbox"] = {"type": sandbox, "options": {}}
+            overrides["sandbox"] = {"type": sandbox}
         if model:
             overrides["default_model"] = model
         if api_base:
@@ -756,6 +781,27 @@ def run_launch(
     wf_data = load_workflow_dict(wf_file, load_local=False if objective else True)
     cfg = wf_data.get("config", {})
     initial_sb_type = (cfg.get("sandbox") or {}).get("type")
+    if verification_manifest_path:
+        if not bool(cfg.get("wordpress_audit_profile")):
+            print("❌ --verify-manifest requires a workflow with wordpress_audit_profile=true.", file=sys.stderr)
+            return EXIT_USAGE
+        effective_verify_sandbox = sandbox or initial_sb_type
+        if effective_verify_sandbox != "remote":
+            print("❌ --verify-manifest requires the remote sandbox for runtime plugin fingerprinting; downgrade is refused.", file=sys.stderr)
+            return EXIT_USAGE
+        verify_sandbox_options = ((cfg.get("sandbox") or {}).get("options") or {})
+        if not (verify_sandbox_options.get("reset_cmd") or verify_sandbox_options.get("reset_argv")):
+            print(
+                "❌ --verify-manifest requires sandbox.options.reset_cmd or reset_argv "
+                "to restore a clean WordPress state before every candidate.", file=sys.stderr,
+            )
+            return EXIT_USAGE
+        if not verify_sandbox_options.get("runtime_target_path"):
+            print(
+                "❌ --verify-manifest requires sandbox.options.runtime_target_path so the Docker plugin "
+                "version can be checked against the static source snapshot.", file=sys.stderr,
+            )
+            return EXIT_USAGE
 
     # Resolve effective budget: CLI overrides > workflow budget > default BudgetConfig
     wf_budget_raw = wf_data.get("budget") or cfg.get("budget") or {}
@@ -773,7 +819,7 @@ def run_launch(
     # Build overrides dict
     overrides = {}
     if sandbox:
-        overrides["sandbox"] = {"type": sandbox, "options": {}}
+        overrides["sandbox"] = {"type": sandbox}
     if model:
         overrides["default_model"] = model
     if api_base:
@@ -954,6 +1000,8 @@ def run_launch(
                 max_input_tokens=max_input_tokens,
                 no_memory=no_memory,
                 intra_run_learning=intra_run_learning,
+                verification_manifest_path=verification_manifest_path,
+                verification_source_db_path=verification_source_db_path,
                 # Already paid for above. Surveying chromium costs ~65s; the pipeline
                 # would otherwise repeat it to answer the same question.
                 precomputed_astm=survey_astm,
@@ -990,6 +1038,8 @@ def main() -> int:
         args.seed_report = _resolve_from_invocation_dir(args.seed_report, inv_dir)
         args.import_knowledge = _resolve_from_invocation_dir(args.import_knowledge, inv_dir)
         args.path_root = _resolve_from_invocation_dir(args.path_root, inv_dir)
+        args.verify_manifest = _resolve_from_invocation_dir(args.verify_manifest, inv_dir)
+        args.verification_source_db = _resolve_from_invocation_dir(args.verification_source_db, inv_dir)
 
     # Parsed here so a bad value is a usage error (exit 64), not a stack
     # trace from inside the run and not exit 2, which means "paused at
@@ -1044,6 +1094,7 @@ def main() -> int:
     from main import _SPEND_REPORT, write_spend_report
 
     _SPEND_REPORT["path"] = args.spend_report or ""
+    _SPEND_REPORT["report_export"] = {"status": "not_reached"}
     exit_code: Optional[int] = None
     prev_sigterm = None
     try:
@@ -1104,6 +1155,8 @@ def main() -> int:
             max_input_tokens=max_input_tokens,
             no_memory=args.no_memory,
             intra_run_learning=args.intra_run_learning,
+            verification_manifest_path=args.verify_manifest,
+            verification_source_db_path=args.verification_source_db,
         )
     except MantisAuthError as ae:
         print(f"\n{ae}", file=sys.stderr)

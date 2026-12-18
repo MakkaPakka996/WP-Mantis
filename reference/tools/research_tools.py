@@ -14,6 +14,7 @@
 
 from pathlib import Path
 import json
+import difflib
 import logging
 import os
 import posixpath
@@ -64,6 +65,57 @@ MAX_READ_SIZE = 1024 * 1024  # 1 MiB
 # points at read_file's start_line/end_line parameters and at
 # get_function_boundary; it never truncates anything (MAX_READ_SIZE does).
 LARGE_READ_NOTE_BYTES = 128 * 1024
+
+
+def _missing_source_guidance(ctx: Any, requested: str) -> str:
+    """Suggest only existing files contained by the local scan target."""
+    root_text = str(getattr(ctx, "jail_dir", "") or "")
+    if not root_text:
+        return f"Error: File not found: {requested}. Re-run list_files and use an exact target-relative path."
+    try:
+        root = Path(root_text).resolve(strict=True)
+    except OSError:
+        return f"Error: File not found: {requested}. Re-run list_files and use an exact target-relative path."
+    if root.is_file():
+        candidates = [root]
+        base = root.parent
+    elif root.is_dir():
+        candidates = []
+        base = root
+        skipped = {".git", "node_modules", "vendor", "uploads", "cache", "caches", ".venv", "__pycache__"}
+        visited = 0
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [name for name in dirs if name not in skipped and not (Path(directory) / name).is_symlink()]
+            for name in files:
+                path = Path(directory) / name
+                if path.is_symlink():
+                    continue
+                candidates.append(path)
+                visited += 1
+                if visited >= 20000:
+                    break
+            if visited >= 20000:
+                break
+    else:
+        return f"Error: File not found: {requested}. Re-run list_files and use an exact target-relative path."
+
+    rel_by_name: dict[str, list[str]] = {}
+    for path in candidates:
+        try:
+            rel = path.relative_to(base).as_posix()
+        except ValueError:
+            continue
+        rel_by_name.setdefault(path.name, []).append(rel)
+    basename = Path(str(requested).replace("\\", "/")).name
+    matches = difflib.get_close_matches(basename, sorted(rel_by_name), n=5, cutoff=0.52)
+    suggestions = [rel for name in matches for rel in rel_by_name[name]][:5]
+    if suggestions:
+        return (
+            f"Error: File not found: {requested}. Closest existing files inside this scan target: "
+            + ", ".join(f"'{item}'" for item in suggestions)
+            + ". Re-read the exact path before reasoning from it."
+        )
+    return f"Error: File not found: {requested}. No close existing path was found; call list_files and use an exact target-relative path."
 
 # Maximum directory entries returned by list_files in a single response.
 #
@@ -266,6 +318,35 @@ async def read_file(filepath: str, start_line: int = 0, end_line: int = 0) -> st
         except OSError:
             pass
 
+    if clean_path and not os.path.isabs(clean_path) and ctx.jail_dir and os.path.isdir(ctx.jail_dir):
+        try:
+            _jail_real = os.path.realpath(ctx.jail_dir)
+            _jail_base = os.path.basename(_jail_real)
+            if (
+                _jail_base
+                and clean_path.startswith(_jail_base + "/")
+                and not os.path.exists(os.path.join(ctx.jail_dir, clean_path))
+            ):
+                _stripped = clean_path[len(_jail_base) + 1:]
+                _parts = [p for p in _stripped.split("/") if p]
+                if _stripped and ".." not in _parts:
+                    _cur = _jail_real
+                    _has_symlink = False
+                    for _part in _parts:
+                        _cur = os.path.join(_cur, _part)
+                        if os.path.islink(_cur):
+                            _has_symlink = True
+                            break
+                    if not _has_symlink:
+                        _cand_real = os.path.realpath(os.path.join(_jail_real, _stripped))
+                        if (
+                            _cand_real.startswith(_jail_real + os.sep)
+                            and os.path.isfile(_cand_real)
+                        ):
+                            clean_path = _stripped
+        except OSError:
+            pass
+
     if _is_single_file_campaign(ctx) and ctx.jail_dir and clean_path:
         # A single-file campaign reads its one file. The guest holds the
         # whole tree (a PoC needs the module around the file), and it
@@ -373,7 +454,9 @@ async def read_file(filepath: str, start_line: int = 0, end_line: int = 0) -> st
                 "function's exact extent instead of the whole file.]"
             )
         return result
-    except (PermissionError, FileNotFoundError, ValueError) as e:
+    except FileNotFoundError:
+        return _missing_source_guidance(ctx, clean_path)
+    except (PermissionError, ValueError) as e:
         return f"Error: {e}"
     except Exception as e:
         if ctx.sandbox is not None and type(ctx.sandbox).__name__ not in (
@@ -689,8 +772,11 @@ def _find_matching_jail_files(jail_root: str, suffix: str, max_entries: int = 10
 
 
 def _is_single_file_campaign(ctx: Any) -> bool:
-    """True only for true single-file campaigns, never multi-file cross-functional batches."""
+    """True only for true single-file campaigns, never multi-file cross-functional batches
+    or isolated dynamic verification runs (which remain confined to jail_dir)."""
     if ctx is None or not getattr(ctx, "target_file", "") or not os.path.isfile(ctx.target_file):
+        return False
+    if getattr(ctx, "verification_finding_id", None) is not None:
         return False
     group = getattr(ctx, "group_targets", ()) or ()
     if len(group) > 1:
@@ -1484,7 +1570,7 @@ def report_findings(report: ReportedFindingsBatch) -> str:
 # Stages whose job spans the whole run: the reporter writes the run-level
 # packet and the chainer looks for exploit chains across campaigns. Every
 # other stage sees only its own campaign's findings.
-_RUN_WIDE_FINDINGS_NODES = frozenset({"reporter", "chainer"})
+_RUN_WIDE_FINDINGS_NODES = frozenset({"reporter", "chainer", "wp_patchstack_focus", "wp_patchstack_triage"})
 
 # What a run-wide stage is shown of ANOTHER campaign's finding. The full
 # record (description, root-cause summary, patch, triage) is the campaign's
@@ -1572,6 +1658,7 @@ def get_findings(filepath: str = "") -> str:
         # under the single-file jail. Same subtree rule as update_status.
         own_scope = getattr(ctx, "target_file", "") or None
         active_node = str(getattr(ctx, "active_node", "") or "")
+        verification_id = getattr(ctx, "verification_finding_id", None)
         # In blind repeat passes (--passes > 1), researcher starts blind to
         # earlier passes' findings until it submits its own report_findings,
         # preventing anchor bias against undiscovered vulnerability classes.
@@ -1588,6 +1675,11 @@ def get_findings(filepath: str = "") -> str:
             raw_file_findings = read_findings(
                 resolved_db, filepath=clean_fp, run_id=ctx.run_id, pass_index=pass_filter
             )
+            if verification_id is not None:
+                raw_file_findings = [
+                    row for row in raw_file_findings
+                    if int(row.get("id") or 0) == int(verification_id)
+                ]
             findings = _bounded_findings(raw_file_findings, [])
         else:
             own = read_findings(
@@ -1598,7 +1690,9 @@ def get_findings(filepath: str = "") -> str:
                 pass_index=pass_filter,
             )
             others: list = []
-            if run_wide and own_scope:
+            if verification_id is not None:
+                own = [row for row in own if int(row.get("id") or 0) == int(verification_id)]
+            elif run_wide and own_scope:
                 own_ids = {f.get("id") for f in own}
                 others = [f for f in read_findings(resolved_db, run_id=ctx.run_id)
                           if f.get("id") not in own_ids]
@@ -1621,9 +1715,14 @@ def get_evidence_ledger(filepath: str = "") -> str:
 
     ``finding.status`` describes the review lifecycle. ``evidence_state`` is
     separate and is derived from the sandbox wrapper: ``evidence_present``
-    permits ``dynamic_confirmed``; ``evidence_absent`` or ``not_attempted``
-    never does. This single join is shared by the WP reporter and Patchstack
-    triage so they cannot disagree about whether a response was captured.
+    permits ``dynamic_confirmed``; ``effect_observed`` is a structured
+    database/application state delta and ``output_observed`` means command
+    output was captured. Neither is reached-sink proof; ``evidence_absent``
+    or ``not_attempted`` never permits dynamic confirmation. ``target_behavior_observed``
+    is a weaker observation flag: a target-shaped HTTP/WordPress response or a
+    structured state delta was seen, but it is not a vulnerability confirmation.
+    This single join is shared by the WP reporter and Patchstack triage so they
+    cannot disagree about whether a response was captured.
     """
     ctx = current_run_context.get()
     if ctx is None or not ctx.db_path:
@@ -1643,6 +1742,9 @@ def get_evidence_ledger(filepath: str = "") -> str:
             campaign=None if getattr(ctx, "active_node", "") in _RUN_WIDE_FINDINGS_NODES else (getattr(ctx, "target_file", "") or None),
             pass_index=None if getattr(ctx, "active_node", "") in _RUN_WIDE_FINDINGS_NODES else max(1, int(getattr(ctx, "pass_index", 1) or 1)),
         )
+        verification_id = getattr(ctx, "verification_finding_id", None)
+        if verification_id is not None:
+            rows = [row for row in rows if int(row.get("id") or 0) == int(verification_id)]
         evidence = {int(item["finding_id"]): item for item in read_finding_evidence(db, ctx.run_id, resource=None)}
         joined = []
         for finding in rows:
@@ -1659,12 +1761,19 @@ def get_evidence_ledger(filepath: str = "") -> str:
                 "status": finding.get("status"),
                 "evidence_state": ev.get("evidence_state", "not_attempted"),
                 "evidence_present": bool(ev.get("evidence_present", ev.get("reproduced", False))),
+                "dynamic_confirmed": bool(ev.get("dynamic_confirmed", ev.get("reproduced", False))),
+                "target_behavior_observed": bool(ev.get("target_behavior_observed", False)),
+                "observation_basis": ev.get("observation_basis", []),
+                "execution_lock": ev.get("execution_lock", {}),
                 "ran": ev.get("ran"),
                 "exit_code": ev.get("exit_code"),
                 "sink_symbol": ev.get("sink_symbol", ""),
                 "reason": ev.get("reason", ""),
                 "command": ev.get("command", ""),
                 "output": ev.get("output", ""),
+                "output_observed": bool(ev.get("output_observed", bool(ev.get("output", "")))),
+                "output_sha256": ev.get("output_sha256", ""),
+                "observed_state_changes": ev.get("observed_state_changes", []),
                 "sentinel_path": ev.get("sentinel_path", ""),
                 "artifact_filepath": ev.get("artifact_filepath", ""),
             })
@@ -2521,6 +2630,20 @@ def dedupe_findings(
                     "any active in-scope finding; pass explicit primary_id from get_findings()."
                 )
             resolved_primary_id = int(title_matches[0][0])
+
+        if bool(getattr(ctx, "wordpress_audit_profile", False)) and duplicate_titles:
+            return (
+                "ERROR DEDUPLICATING FINDINGS: WP-Mantis requires explicit duplicate_ids; "
+                "title-based merges could collapse distinct technical findings."
+            )
+
+        if bool(getattr(ctx, "wordpress_audit_profile", False)) and duplicate_ids:
+            try:
+                requested_ids = sorted({int(value) for value in duplicate_ids})
+            except (TypeError, ValueError):
+                return "ERROR DEDUPLICATING FINDINGS: WP-Mantis requires numeric duplicate_ids."
+            if resolved_primary_id in requested_ids:
+                return "ERROR DEDUPLICATING FINDINGS: primary_id cannot also appear in duplicate_ids."
 
         for dt in duplicate_titles or []:
             if dt == primary_title:

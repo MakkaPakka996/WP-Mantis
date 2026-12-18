@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from typing import Any, Optional
 
 
@@ -54,6 +55,10 @@ def record_tool_trace(
     try:
         seq = int(getattr(ctx, "tool_trace_sequence", 0) or 0) + 1
         ctx.tool_trace_sequence = seq
+        scope = str(getattr(ctx, "tool_trace_scope", "") or "")
+        if not scope:
+            scope = uuid.uuid4().hex[:8]
+            setattr(ctx, "tool_trace_scope", scope)
         payload: dict[str, Any] = {
             "sequence": seq,
             "timestamp": time.time(),
@@ -68,11 +73,12 @@ def record_tool_trace(
         from core.database import record_artifact
 
         resource = str(getattr(ctx, "artifact_resource", "") or getattr(ctx, "target_file", "") or "")
+        prefix = f"finding_{int(finding_id)}_" if finding_id is not None else ""
         record_artifact(
             ctx.db_path,
             ctx.run_id,
             "tool_trace",
-            f"workspace/.structured/tool_trace/{seq:06d}.json",
+            f"workspace/.structured/tool_trace/{prefix}{scope}_{seq:06d}.json",
             json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str),
             metadata={
                 "resource": resource,
