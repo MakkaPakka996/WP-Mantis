@@ -1,10 +1,10 @@
 {
   "policy_name": "WP-Mantis Patchstack 2026 focus gate",
-  "policy_version": "2026.12.17",
+  "policy_version": "2026.12.20",
   "source_url": "https://patchstack.com/database/report",
   "supporting_source_url": "https://patchstack.com/articles/bug-bounty-guidelines-rules/",
   "historical_announcement_url": "https://patchstack.com/articles/the-future-of-the-patchstack-bug-bounty-program/",
-  "rules_checked_on": "2026-12-17",
+  "rules_checked_on": "2026-12-20",
   "deep_dive_classes": [
     "rce_code_execution",
     "shortcode_execution",
@@ -16,10 +16,10 @@
     "insecure_deserialization",
     "php_object_injection",
     "lfi_rfi",
-    "xss",
-    "ssrf"
+    "xss"
   ],
   "conditional_asset_classes": [
+    "ssrf",
     "arbitrary_settings_change",
     "bac_idor",
     "csrf",
@@ -31,6 +31,7 @@
     "other"
   ],
   "notes_only_default_classes": [
+    "ssrf",
     "arbitrary_settings_change",
     "bac_idor",
     "csrf",
@@ -129,5 +130,5 @@
     "high": 1.0,
     "unknown": 0.4
   },
-  "important": "Current report-form scope controls WP-Mantis eligibility review; supporting rules pages may contain older or differently scoped XP wording. The May 29, 2026 announcement is historical context. Patchstack 2026 role, vulnerability-type, active-install, and XP-penalty (Rule 14.1) multipliers are stored separately from WP-Mantis's focus_sort score. Their product without CVSS is only a documented multiplier component, not final XP, severity, eligibility, acceptance, or vulnerability confirmation; the current report form says mVDP Contributor reports may no longer receive XP. Positive-AXP precedent matches are historical references only and never change any gate. VDP badges are observation-time plugin-page labels, not proof of submission-time program route. Rules checked on 2026-12-17; re-check before submission because Patchstack can change them without notice."
+  "important": "Current report-form scope (effective June 1, 2026; re-checked 2026-12-20) controls WP-Mantis eligibility review: race conditions and blind SSRF are rejected outside mVDP; price tampering, payment bypass, and IDOR/BAC limited to PII, attachments, tickets, events, orders, or appointments are not processed outside mVDP; WP-CLI/server-side-only PoCs are rejected; untested or incorrect AI-assumption reports risk an automatic one-week ban. Patchstack 2026 role, vulnerability-type, active-install, and XP-penalty (Rule 14.1) multipliers are stored separately from WP-Mantis's focus_sort score. Their product without CVSS is only a documented multiplier component, not final XP, severity, eligibility, acceptance, or vulnerability confirmation; the current report form says mVDP Contributor reports may no longer receive XP. Positive-AXP precedent matches are historical references only and never change any gate. VDP badges are observation-time plugin-page labels, not proof of submission-time program route. Re-check before submission because Patchstack can change rules without notice."
 }

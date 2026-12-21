@@ -262,7 +262,7 @@ _LANGUAGE_RISK = {
 # language is worse than no signal, because it is indistinguishable from a real finding.
 _SURFACE_PATTERNS: tuple[tuple[re.Pattern, float, str], ...] = (
     # --- Native / systems surface ---
-    (re.compile(r"\b(?:bind|listen|accept|recvfrom|recvmsg|WSARecv)\s*\("), 3.0, "network_listener"),
+    (re.compile(r"(?<!\.)\b(?:bind|listen|accept|recvfrom|recvmsg|WSARecv)\s*\("), 3.0, "network_listener"),
     (re.compile(r"\bSOCK_(?:STREAM|DGRAM|RAW)\b|\bAF_INET6?\b"), 2.0, "network_listener"),
     (re.compile(r"\bioctl\s*\(|\bSYSCALL_DEFINE\d|\bcopy_(?:from|to)_user\s*\("), 3.0, "syscall_surface"),
     (re.compile(r"\bmojo::|\bIPC_MESSAGE_|\bgrpc::|\bDBus[A-Z]|\bBinder\b|\bAIDL\b"), 2.5, "ipc_endpoint"),
@@ -278,6 +278,13 @@ _SURFACE_PATTERNS: tuple[tuple[re.Pattern, float, str], ...] = (
     (re.compile(r"\b(?:RequestMapping|GetMapping|PostMapping|HttpServlet|HttpServletRequest|RestController)\b"), 2.5, "request_handler"),
     (re.compile(r"\b(?:http\.HandleFunc|http\.ResponseWriter|gin\.Context|echo\.Context|fiber\.Ctx|mux\.Vars)\b"), 2.5, "request_handler"),
     (re.compile(r"\[Http(?:Get|Post|Put|Delete|Patch)\b|\b(?:FromBody|FromQuery)\b|\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b"), 2.5, "request_handler"),
+    # --- WordPress / PHP plugin attack surface ---
+    (re.compile(r"""['"](?:wp_ajax_nopriv_|wp_ajax_|admin_post_nopriv_|admin_post_)[^'"]+['"]|\bregister_rest_route\s*\(|\bWP_REST_Request\b|\badd_shortcode\s*\("""), 3.0, "request_handler"),
+    (re.compile(r"\$wpdb->(?:query|get_results|get_var|get_row|get_col|prepare)\s*\("), 2.5, "sql_injection"),
+    (re.compile(r"\bmaybe_unserialize\s*\("), 3.0, "deserialization"),
+    (re.compile(r"\b(?:wp_handle_upload|wp_handle_sideload|move_uploaded_file|wp_delete_file|unlink|file_get_contents|readfile)\s*\("), 2.5, "path_handling"),
+    (re.compile(r"\b(?:current_user_can|check_ajax_referer|check_admin_referer|wp_verify_nonce|permission_callback)\b"), 2.0, "authz"),
+    (re.compile(r"\b(?:wp_remote_get|wp_remote_post|wp_remote_request|wp_safe_remote_get|wp_safe_remote_post)\s*\("), 1.5, "outbound_request"),
     # --- Injection sinks ---
     (re.compile(r"\b(?:eval|execScript)\s*\(|\bnew\s+Function\s*\("), 3.0, "code_injection"),
     (re.compile(r"\bchild_process\b|\bexecSync\s*\(|\bspawnSync\s*\(|\bsubprocess\.(?:run|Popen|call)\b"), 3.0, "command_injection"),

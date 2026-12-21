@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Two-run handoff from WordPress static findings to isolated verification.
 
 The manifest is a pointer to findings in the knowledge database, not an
@@ -76,8 +90,13 @@ def build_verification_candidate_directive(
         "Use only the exact verification-run finding ID for the evidence tool. "
         "Do not edit the audited source. A clean reset is required before each test. "
         "When the read-only WordPress runtime oracle MU-plugin is enabled in the container, "
-        "include the `X-Mantis-Nonce: $MANTIS_SENTINEL_NONCE` header on HTTP verification "
-        "requests so runtime hook telemetry can be correlated fail-closed.",
+        "include the `X-Mantis-Nonce: $MANTIS_SENTINEL_NONCE` header ONLY on the final "
+        "HTTP exploit/verification request (never on fixture-setup or control requests) and "
+        "pass the target PHP function/method as `sink_symbol` so runtime hook telemetry can "
+        "be correlated fail-closed without misattributing setup or benign upstream hooks. "
+        "Never mint WordPress nonces via `wp_create_nonce()`, `wp_nonce_field()`, or "
+        "`wp_nonce_url()` in WP-CLI/PHP; any required nonce must be fetched over real HTTP "
+        "from a page or endpoint accessible to the claimed attacker role.",
         str(description or ""),
     ])
     return "\n".join(line for line in lines if line)
@@ -141,20 +160,91 @@ def fingerprint_source_tree(root: str | os.PathLike[str]) -> dict[str, Any]:
     }
 
 
-def _candidate_priority(row: dict[str, Any]) -> tuple[int, int, int]:
+def _candidate_priority_details(row: dict[str, Any]) -> tuple[int, int, int, int, int, str]:
+    """Rank verification candidates by Patchstack high-yield class, attacker role, and severity.
+
+    Ordering prioritizes unauthenticated/low-privilege high-impact classes
+    (RCE, arbitrary file ops, SQLi, PHP Object Injection, privilege escalation,
+    XSS, BAC/IDOR, CSRF, SSRF) ahead of low-yield noise (PHP 8 TypeError,
+    open redirects, UI notice dismissals) and explicit admin-only paths, while
+    retaining every static_confirmed candidate in the manifest.
+    """
     title = str(row.get("title") or "").lower()
+    desc = str(row.get("description") or "").lower()
     cwe = str(row.get("cwe") or "").lower()
     terms = (title + " " + cwe).replace("-", " ")
-    if any(term in terms for term in ("rce", "code execution", "arbitrary file upload", "sql injection", "sqli", "deserialization", "lfi", "file inclusion")):
+    full_terms = (title + " " + desc[:600] + " " + cwe).replace("-", " ")
+
+    low_yield_markers = (
+        "cwe 704", "cwe 457", "cwe 601", "cwe 116", "cwe 697",
+        "typeerror", "illegal offset type", "undefined variable",
+        "open redirect", "dismiss_notice", "xdismiss", "dismiss_xnotice",
+        "track_form_view", "计数污染", "html 注入", "属性注入",
+    )
+    high_impact_markers = (
+        "rce", "code execution", "command injection", "arbitrary file upload",
+        "arbitrary upload", "arbitrary file delet", "arbitrary delet",
+        "arbitrary file download", "arbitrary file read", "sql injection",
+        "sqli", "deserialization", "php object injection", "unserialize",
+        "lfi", "rfi", "file inclusion", "privilege escalation",
+        "cwe 78", "cwe 89", "cwe 94", "cwe 98", "cwe 434", "cwe 502", "cwe 269",
+        "任意文件", "sql 注入", "sql注入", "命令执行", "代码执行", "反序列化", "提权",
+    )
+    medium_impact_markers = (
+        "xss", "cross site scripting", "ssrf", "file download", "csrf",
+        "broken access control", "broken authentication", "idor",
+        "arbitrary settings", "option overwrite", "shortcode execution",
+        "cwe 79", "cwe 918", "cwe 352", "cwe 862", "cwe 863", "cwe 287", "cwe 306", "cwe 639",
+        "越权", "未授权", "跨站脚本",
+    )
+
+    if any(term in terms for term in low_yield_markers):
+        class_rank = 3
+    elif any(term in terms for term in high_impact_markers):
         class_rank = 0
-    elif any(term in terms for term in ("xss", "cross site scripting", "ssrf", "file download", "privilege escalation")):
+    elif any(term in terms for term in medium_impact_markers):
         class_rank = 1
     else:
         class_rank = 2
+
+    # Strip victim-role phrases so "victim is unauthenticated" does not look like an unauth attacker.
+    actor_text = (
+        full_terms
+        .replace("受害者为未认证", "")
+        .replace("输出到未认证访客", "")
+        .replace("victim is unauthenticated", "")
+    )
+    if any(tok in actor_text for tok in (
+        "unauthenticated", "wp_ajax_nopriv_", "未认证", "匿名访客", "匿名提交", "匿名可控",
+    )):
+        role_rank = 0
+    elif any(tok in actor_text for tok in (
+        "subscriber", "customer", "订阅者", "任意已登录", "低权限用户",
+    )):
+        role_rank = 1
+    elif any(tok in actor_text for tok in (
+        "admin only", "administrator only", "manage_options 可", "仅管理员", "editor_or_higher",
+    )) and "privilege escalation" not in terms and "提权" not in terms:
+        role_rank = 3
+    else:
+        role_rank = 2
+
+    if class_rank in (0, 1) and role_rank <= 2:
+        bucket, bucket_label = 0, "patchstack_high_yield"
+    elif class_rank == 2 and role_rank <= 2:
+        bucket, bucket_label = 1, "standard"
+    else:
+        bucket, bucket_label = 2, "low_yield_or_admin_only"
+
     severity = {"critical": 0, "high": 1, "medium": 2, "low": 3}.get(
         str(row.get("severity") or "").lower(), 4
     )
-    return class_rank, severity, int(row.get("id") or 0)
+    return bucket, class_rank, role_rank, severity, int(row.get("id") or 0), bucket_label
+
+
+def _candidate_priority(row: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    bucket, class_rank, role_rank, severity, fid, _ = _candidate_priority_details(row)
+    return bucket, class_rank, role_rank, severity, fid
 
 
 def build_candidate_manifest(db_path: str, run_id: str, target_root: str, execution_status: str) -> dict[str, Any]:
@@ -204,9 +294,11 @@ def build_candidate_manifest(db_path: str, run_id: str, target_root: str, execut
 
     candidates = []
     for rank, row in enumerate(deduped_rows, 1):
+        _, class_rank, _, _, _, bucket_label = _candidate_priority_details(row)
         entry: dict[str, Any] = {
             "priority": rank,
-            "priority_class": _candidate_priority(row)[0],
+            "priority_class": class_rank,
+            "priority_bucket": bucket_label,
             "source_finding_id": int(row["id"]),
             "title": str(row.get("title") or ""),
             "severity": str(row.get("severity") or "UNKNOWN"),
@@ -432,6 +524,42 @@ def clone_manifest_findings(
     }
     record_artifact(db_path, verification_run_id, "wp_verification_map", "workspace/kb/wordpress/source-finding-map.json",
                     json.dumps(mapping, ensure_ascii=False, indent=2), metadata={"generated_by": "verification_harness"})
+    # Carry over saved WordPress.org/advisory history snapshots from the static run
+    # into the verification finalize campaign so Patchstack preflight and submission
+    # packets retain plugin_snapshot (active installs, latest version, 3-year window).
+    try:
+        from core.database import read_artifacts_like
+
+        finalize_resource = f"{Path(manifest['target_root']).resolve()}#wpverify-finalize"
+        history_rows = read_artifacts_like(
+            source_db,
+            source_run,
+            "workspace/kb/wordpress/plugin-history/%",
+            artifact_type="wordpress_history",
+        )
+        for hrow in history_rows:
+            hpath = str(hrow.get("filepath") or "").strip()
+            hcontent = str(hrow.get("content") or "")
+            if not hpath or not hcontent:
+                continue
+            try:
+                hmeta = json.loads(hrow.get("metadata_json") or "{}")
+                if not isinstance(hmeta, dict):
+                    hmeta = {}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                hmeta = {}
+            hmeta["resource"] = finalize_resource
+            hmeta["cloned_from_run_id"] = source_run
+            record_artifact(
+                db_path,
+                verification_run_id,
+                "wordpress_history",
+                hpath,
+                hcontent,
+                metadata=hmeta,
+            )
+    except Exception:
+        pass
     return result
 
 
@@ -478,7 +606,7 @@ def apply_verification_graph(raw_workflow: dict[str, Any]) -> dict[str, Any]:
         },
         {
             "id": "wp_patchstack_triage", "type": "agent", "skill": "wordpress-patchstack-triage",
-            "tools": ["read_file", "get_findings", "get_evidence_ledger", "get_plan",
+            "tools": ["read_file", "write_file", "get_findings", "get_evidence_ledger", "get_plan",
                       "get_threat_model", "get_wordpress_policy_decisions"],
         },
         {

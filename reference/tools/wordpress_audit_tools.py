@@ -44,7 +44,10 @@ _COVERAGE_JSON = "workspace/kb/wordpress/audit-coverage.json"
 _MAX_SYMBOLS = 50_000
 _MAX_FILES_READ = 2_000
 _MAX_SOURCE_BYTES = 512 * 1024
-_REF_RE = re.compile(r"^([^:\r\n]+):(\d+)(?:-(\d+))?$")
+_REF_RE = re.compile(
+    r"^`?([^:\r\n`]+?):L?(\d+)(?:-L?(\d+))?`?(?:$|[\s—–,;(\[].*)$",
+    re.DOTALL,
+)
 
 _SOURCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("request_input", re.compile(r"\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER)\b|php://input|->get_param\s*\(")),
@@ -186,17 +189,40 @@ def _artifact_write(ctx: Any, filepath: str, artifact_type: str, content: str) -
     record_artifact(resolve_db_path(ctx.db_path), ctx.run_id, artifact_type, filepath, content, metadata=meta)
 
 
-def _valid_ref(value: str) -> bool:
-    match = _REF_RE.fullmatch(str(value or "").strip())
-    if not match:
+def _is_safe_rel_path(raw_path: str) -> bool:
+    path = str(raw_path or "").strip().replace("\\", "/")
+    if not path or "\r" in path or "\n" in path or "\x00" in path:
         return False
-    path = match.group(1).replace("\\", "/")
     pure = PurePosixPath(path)
     return (
-        not pure.is_absolute()
+        not path.startswith(("/", "~"))
+        and not pure.is_absolute()
         and not re.match(r"^[A-Za-z]:", path)
-        and all(part not in ("", ".", "..") for part in pure.parts)
+        and all(part not in ("", ".", "..") for part in path.split("/"))
     )
+
+
+def _valid_ref(value: str) -> bool:
+    match = _REF_RE.match(str(value or "").strip())
+    if not match:
+        return False
+    start = int(match.group(2))
+    end = int(match.group(3)) if match.group(3) is not None else None
+    if start < 1 or (end is not None and end < start):
+        return False
+    return _is_safe_rel_path(match.group(1))
+
+
+def _ref_repo_path(value: str) -> str:
+    text = str(value or "").strip()
+    match = _REF_RE.match(text)
+    if match and _is_safe_rel_path(match.group(1)):
+        return match.group(1).strip().replace("\\", "/")
+    cleaned = text.strip("`").strip()
+    if _is_safe_rel_path(cleaned):
+        return cleaned.replace("\\", "/")
+    head = cleaned.split(None, 1)[0].strip("`") if cleaned else ""
+    return head.replace("\\", "/")
 
 
 def _safe_source_location(value: str) -> bool:
@@ -204,13 +230,11 @@ def _safe_source_location(value: str) -> bool:
     text = str(value or "").strip()
     if _valid_ref(text):
         return True
-    path = text.replace("\\", "/")
-    pure = PurePosixPath(path)
-    return bool(path) and (
-        not pure.is_absolute()
-        and not re.match(r"^[A-Za-z]:", path)
-        and all(part not in ("", ".", "..") for part in path.split("/"))
-    )
+    cleaned = text.strip("`").strip()
+    if _is_safe_rel_path(cleaned):
+        return True
+    head = cleaned.split(None, 1)[0].strip("`") if cleaned else ""
+    return bool(head) and ":" not in head and _is_safe_rel_path(head)
 
 
 def _md_path_candidates(payload: dict[str, Any]) -> str:
@@ -781,14 +805,14 @@ def record_wordpress_audit_coverage(batch: WordPressAuditCoverageBatch) -> str:
                 corrected_updates.append(update)
                 continue
             evidence_paths = {
-                str(ref).rsplit(":", 1)[0]
+                _ref_repo_path(ref)
                 for ref in update.evidence_refs
             }
             candidates = []
             for row in matrix_rows:
                 canonical = str(row.get("entrypoint_id") or "")
                 source_paths = {
-                    str(ref).rsplit(":", 1)[0]
+                    _ref_repo_path(ref)
                     for ref in row.get("source_refs", [])
                 }
                 # Correct only one-character typos backed by a source citation

@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from pydantic import ValidationError
 
 from core.context import current_run_context
-from core.database import read_artifact, read_findings, record_artifact
+from core.database import read_artifact, read_artifacts_like, read_findings, record_artifact
 from core.llm_gateway import wrap_untrusted_content
 from core.paths import resolve_db_path
 from core.schemas import WordPressPolicyFocusBatch, WordPressPolicyCandidateInput
@@ -183,13 +184,13 @@ def _xss_evidence_gaps(candidate: WordPressPolicyCandidateInput) -> tuple[list[s
     return blockers, missing
 
 
-def _program_eligibility(
+def _program_eligibility_details(
     candidate: WordPressPolicyCandidateInput,
     role_ok: bool,
     role_unknown: bool,
     measurable_impact: bool,
     policy: dict[str, Any],
-) -> tuple[str, list[str]]:
+) -> tuple[str, list[str], list[str]]:
     """Evaluate Patchstack submission scope separately from WP-Mantis focus."""
     blockers: list[str] = []
     missing: list[str] = []
@@ -289,10 +290,30 @@ def _program_eligibility(
     if candidate.vulnerability_class == "arbitrary_settings_change" and not (set(candidate.security_assets) & {"site_control", "plugin_theme_code", "administrator_account", "credentials_or_tokens"}):
         missing.append("证明被改设置是 WordPress option 且会显著影响站点安全")
     if candidate.vulnerability_class == "bac_idor":
-        if candidate.bac_idor_low_impact_object_only == "yes":
-            blockers.append("BAC/IDOR 仅涉及附件、工单、活动、订单或预约等低影响对象且无更广泛安全影响（规则 3.9）")
-        elif not (set(candidate.security_assets) & {"administrator_account", "credentials_or_tokens", "payment_or_store_credit", "paid_order", "sensitive_document", "sensitive_customer_records", "password_hashes", "backup_or_sql_files", "site_control"}):
-            blockers.append("BAC/IDOR 仅涉及普通 PII、普通业务对象或低影响内容，不符合显著安全影响要求")
+        always_accepted_assets = {
+            "administrator_account", "credentials_or_tokens",
+            "sensitive_document", "sensitive_customer_records",
+            "password_hashes", "backup_or_sql_files", "site_control",
+        }
+        mvdp_only_commerce_assets = {"payment_or_store_credit", "paid_order"}
+        matched_core_assets = set(candidate.security_assets) & always_accepted_assets
+        matched_commerce_assets = set(candidate.security_assets) & mvdp_only_commerce_assets
+        if candidate.bac_idor_low_impact_object_only == "yes" and candidate.mvd_program_covered != "yes":
+            blockers.append(
+                "非 mVDP 下仅涉及附件、工单、活动、订单、预约或普通 PII 的 BAC/IDOR 不予受理（Patchstack 2026-06-01 表单规则）"
+            )
+        elif not matched_core_assets:
+            if matched_commerce_assets:
+                if candidate.mvd_program_covered == "no":
+                    blockers.append(
+                        "非 mVDP 下改价、支付绕过及订单/账单类 BAC/IDOR 不在 Patchstack 受理范围内"
+                    )
+                elif candidate.mvd_program_covered == "unknown":
+                    missing.append(
+                        "改价、支付绕过及订单/账单类 BAC/IDOR 仅在 mVDP 范围内受理；须确认组件属于 mVDP"
+                    )
+            else:
+                blockers.append("BAC/IDOR 仅涉及普通 PII、普通业务对象或低影响内容，不符合显著安全影响要求")
     if candidate.vulnerability_class == "csrf":
         if candidate.csrf_multi_step == "yes":
             blockers.append("多步 CSRF 属于 Patchstack 明确排除项（规则 4.7）")
@@ -306,15 +327,19 @@ def _program_eligibility(
         elif candidate.dos_whole_site_impact != "yes" or candidate.dos_works_without_large_volume != "yes":
             missing.append("证明 DoS 会影响全站且无需大量请求/资源")
     if candidate.vulnerability_class == "race_condition":
-        if candidate.cvss_base_score is not None and candidate.cvss_base_score < 7.1:
+        if candidate.mvd_program_covered == "no":
+            blockers.append("Patchstack 2026-06-01 提报表单已明确拒绝非 mVDP 的 race condition")
+        elif candidate.mvd_program_covered == "unknown":
+            missing.append("Patchstack 2026-06-01 提报表单排除非 mVDP 的 race condition；须确认组件属于 mVDP 并证明显著影响")
+        elif candidate.cvss_base_score is not None and candidate.cvss_base_score < 7.1:
             blockers.append("该 race condition 的 CVSS Base 低于 7.1")
         elif candidate.cvss_base_score is None:
-            missing.append("核算 race condition 的 CVSS Base；Patchstack 排除大多数低于 7.1 的 race")
+            missing.append("核算 mVDP 下 race condition 的 CVSS Base 与可衡量影响")
     if candidate.vulnerability_class == "ssrf":
         if candidate.ssrf_high_impact_proven == "no":
-            blockers.append("SSRF 未证明具体安全影响；仅有回连不够")
+            blockers.append("Patchstack 2026-06-01 提报表单明确拒绝盲 SSRF（blind SSRF）及未证明具体高影响的 SSRF")
         elif candidate.ssrf_high_impact_proven != "yes":
-            missing.append("盲 SSRF 必须证明具体影响，而非仅证明回连")
+            missing.append("Patchstack 2026-06-01 拒绝盲 SSRF；须证明非盲高影响（如读取受保护内部响应或敏感凭据）")
 
     if candidate.mvd_program_covered != "yes":
         if candidate.active_installs is None:
@@ -335,11 +360,27 @@ def _program_eligibility(
         missing.append("补充当前源码路径和行号")
     if not candidate.evidence_refs:
         missing.append("补充可复核的复现证据")
-    if blockers:
-        return "out_of_scope", list(dict.fromkeys(blockers + missing))
-    if missing:
-        return "needs_evidence", list(dict.fromkeys(missing))
-    return "candidate_for_manual_triage", []
+    dedup_blockers = list(dict.fromkeys(blockers))
+    dedup_missing = list(dict.fromkeys(missing))
+    if dedup_blockers:
+        return "out_of_scope", dedup_blockers, dedup_missing
+    if dedup_missing:
+        return "needs_evidence", [], dedup_missing
+    return "candidate_for_manual_triage", [], []
+
+
+def _program_eligibility(
+    candidate: WordPressPolicyCandidateInput,
+    role_ok: bool,
+    role_unknown: bool,
+    measurable_impact: bool,
+    policy: dict[str, Any],
+) -> tuple[str, list[str]]:
+    """Backwards-compatible 2-tuple wrapper around ``_program_eligibility_details``."""
+    status, dedup_blockers, dedup_missing = _program_eligibility_details(
+        candidate, role_ok, role_unknown, measurable_impact, policy
+    )
+    return status, (dedup_blockers if dedup_blockers else dedup_missing)
 
 
 def _evaluate(candidate: WordPressPolicyCandidateInput, policy: dict[str, Any]) -> dict[str, Any]:
@@ -379,11 +420,14 @@ def _evaluate(candidate: WordPressPolicyCandidateInput, policy: dict[str, Any]) 
     }:
         reasons.append("利用依赖不可公开获得的受害者资料、secret/token 或内部 ID；当前前提不可现实获得。")
         focus, submit = "notes_only", "do_not_submit"
-        eligibility, eligibility_reasons = _program_eligibility(candidate, role_ok, role_unknown, False, policy)
+        eligibility, elig_blockers, elig_missing = _program_eligibility_details(candidate, role_ok, role_unknown, False, policy)
+        eligibility_reasons = elig_blockers if elig_blockers else elig_missing
         item.update({"focus_decision": focus, "submission_gate": submit, "reasons": reasons,
                      "required_evidence": required, "priority_weight": _priority(candidate, policy),
                      "program_eligibility": eligibility,
                      "program_eligibility_reasons": eligibility_reasons,
+                     "program_eligibility_blockers": elig_blockers,
+                     "program_eligibility_missing": elig_missing,
                      **_patchstack_factor_fields(candidate, policy)})
         return item
 
@@ -391,11 +435,14 @@ def _evaluate(candidate: WordPressPolicyCandidateInput, policy: dict[str, Any]) 
         required.append("确定实际低权限角色；自定义角色须列出 capabilities 并与 Subscriber/Customer 对照。")
     elif not role_ok:
         reasons.append("管理员/高权限前提不符合普通 Bug Bounty 权限范围；这是提交建议，不会从 WP-Mantis 技术记录或独立沙箱测试中移除该候选。")
-        eligibility, eligibility_reasons = _program_eligibility(candidate, role_ok, role_unknown, False, policy)
+        eligibility, elig_blockers, elig_missing = _program_eligibility_details(candidate, role_ok, role_unknown, False, policy)
+        eligibility_reasons = elig_blockers if elig_blockers else elig_missing
         item.update({"focus_decision": "notes_only", "submission_gate": "do_not_submit", "reasons": reasons,
                      "required_evidence": required, "priority_weight": _priority(candidate, policy),
                      "program_eligibility": eligibility,
                      "program_eligibility_reasons": eligibility_reasons,
+                     "program_eligibility_blockers": elig_blockers,
+                     "program_eligibility_missing": elig_missing,
                      **_patchstack_factor_fields(candidate, policy)})
         return item
 
@@ -461,10 +508,14 @@ def _evaluate(candidate: WordPressPolicyCandidateInput, policy: dict[str, Any]) 
             required.append("区分提权结果是 Contributor 级还是 Administrator 级，以核对范围与官方系数。")
 
     if candidate.vulnerability_class == "ssrf":
-        if candidate.ssrf_high_impact_proven == "unknown":
-            required.append("证明 SSRF 可触达的受保护资源以及明确的高影响结果。")
+        if candidate.ssrf_high_impact_proven == "yes":
+            direct = True
+            asset_exception = False
+        elif candidate.ssrf_high_impact_proven == "unknown":
+            required.append("Patchstack 2026-06-01 拒绝盲 SSRF；须证明非盲高影响（如读取受保护内部资源或凭据）。")
         elif candidate.ssrf_high_impact_proven == "no":
-            reasons.append("没有证明高影响 SSRF 结果；仅有请求发出或 DNS/HTTP 回连不够。")
+            reasons.append("Patchstack 2026-06-01 提报表单明确拒绝盲 SSRF；仅有请求发出或回连不够。")
+            force_notes_only = True
 
     if candidate.discloses_private_content_only == "yes" and candidate.mvd_program_covered != "yes":
         reasons.append("非 mVDP 下仅泄露私密/草稿/受限文章、页面、附件、上传文件或商品内容，属于 Patchstack 排除项（规则 4.4）。")
@@ -474,8 +525,12 @@ def _evaluate(candidate: WordPressPolicyCandidateInput, policy: dict[str, Any]) 
         reasons.append("仅依赖 .phtml 等遗留扩展名的非任意文件上传属于 Patchstack 排除项（规则 4.8）。")
         force_notes_only = True
 
-    if candidate.vulnerability_class == "bac_idor" and candidate.bac_idor_low_impact_object_only == "yes":
-        reasons.append("BAC/IDOR 仅涉及附件、工单、活动、订单或预约等低影响对象且无更广泛安全影响（规则 3.9）。")
+    if (
+        candidate.vulnerability_class == "bac_idor"
+        and candidate.bac_idor_low_impact_object_only == "yes"
+        and candidate.mvd_program_covered != "yes"
+    ):
+        reasons.append("非 mVDP 下仅涉及附件、工单、活动、订单、预约或普通 PII 的 BAC/IDOR 不予受理（Patchstack 2026-06-01 表单规则）。")
         force_notes_only = True
 
     if candidate.vulnerability_class == "csrf":
@@ -497,12 +552,14 @@ def _evaluate(candidate: WordPressPolicyCandidateInput, policy: dict[str, Any]) 
             asset_exception = False
 
     if candidate.vulnerability_class == "race_condition":
-        if candidate.cvss_base_score is not None and candidate.cvss_base_score >= 7.1:
+        if candidate.mvd_program_covered == "yes" and candidate.cvss_base_score is not None and candidate.cvss_base_score >= 7.1:
             direct = True
             asset_exception = False
         else:
-            reasons.append("race condition 的 Patchstack 建议默认 notes_only；Patchstack 2026 将多数 CVSS 低于 7.1 的 race 排除。该标签不影响技术审查或沙箱测试。")
+            reasons.append("Patchstack 2026-06-01 提报表单默认拒绝非 mVDP 的 race condition；默认 notes_only，不影响技术审查或沙箱测试。")
             asset_exception = False
+            if candidate.mvd_program_covered == "no":
+                force_notes_only = True
 
     explicit_asset_exception = (
         asset_exception and has_security_asset and measurable_impact
@@ -559,11 +616,13 @@ def _evaluate(candidate: WordPressPolicyCandidateInput, policy: dict[str, Any]) 
         "explicit_security_asset_exception": explicit_asset_exception,
         "priority_weight": _priority(candidate, policy),
     })
-    eligibility, eligibility_reasons = _program_eligibility(
+    eligibility, elig_blockers, elig_missing = _program_eligibility_details(
         candidate, role_ok, role_unknown, measurable_impact, policy
     )
     item["program_eligibility"] = eligibility
-    item["program_eligibility_reasons"] = eligibility_reasons
+    item["program_eligibility_reasons"] = elig_blockers if elig_blockers else elig_missing
+    item["program_eligibility_blockers"] = elig_blockers
+    item["program_eligibility_missing"] = elig_missing
     item.update(_patchstack_factor_fields(candidate, policy))
     return item
 
@@ -707,6 +766,77 @@ def _md_text(value: Any) -> str:
     return str(value if value is not None else "").replace("|", "\\|").replace("\r", " ").replace("\n", " ")[:1000]
 
 
+def _load_saved_history_snapshot(ctx: Any) -> dict[str, Any] | None:
+    """Return the latest saved wordpress_history JSON payload for this run, if present."""
+    try:
+        db_path = resolve_db_path(ctx.db_path)
+        rows = read_artifacts_like(
+            db_path,
+            ctx.run_id,
+            "workspace/kb/wordpress/plugin-history/%.json",
+            artifact_type="wordpress_history",
+        )
+    except Exception:
+        return None
+    for row in reversed(rows or []):
+        try:
+            payload = json.loads(row.get("content") or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("wordpress_org"), dict):
+            return payload
+    return None
+
+
+def _hydrate_candidate_from_history(
+    candidate: WordPressPolicyCandidateInput,
+    history: dict[str, Any] | None,
+) -> WordPressPolicyCandidateInput:
+    """Fill unknown/None WordPress.org facts from a saved history snapshot without overriding explicit fields."""
+    if not isinstance(history, dict):
+        return candidate
+    wporg = history.get("wordpress_org")
+    if not isinstance(wporg, dict) or wporg.get("status") != "checked":
+        return candidate
+
+    updates: dict[str, Any] = {}
+    if candidate.component_publicly_distributed == "unknown":
+        updates["component_publicly_distributed"] = "yes"
+
+    installs = wporg.get("active_installs")
+    if candidate.active_installs is None and isinstance(installs, int) and not isinstance(installs, bool) and installs >= 0:
+        updates["active_installs"] = installs
+
+    local_ver = str(history.get("local_version") or "").strip()
+    latest_ver = str(wporg.get("latest_version") or "").strip()
+    if candidate.component_latest_stable == "unknown" and local_ver and latest_ver:
+        updates["component_latest_stable"] = "yes" if local_ver == latest_ver else "no"
+
+    last_updated = str(wporg.get("last_updated") or "").strip()
+    if candidate.component_updated_within_3_years == "unknown" and last_updated:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})\b", last_updated)
+        if m:
+            try:
+                updated_dt = datetime.strptime(m.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                ref_dt = datetime.now(timezone.utc)
+                collected_at = str(history.get("collected_at") or "").strip()
+                if collected_at:
+                    try:
+                        ref_dt = datetime.fromisoformat(collected_at.replace("Z", "+00:00"))
+                        if ref_dt.tzinfo is None:
+                            ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        pass
+                within_3y = (ref_dt - updated_dt) <= timedelta(days=3 * 365)
+                updates["component_updated_within_3_years"] = "yes" if within_3y else "no"
+            except ValueError:
+                pass
+
+    if not updates:
+        return candidate
+    return candidate.model_copy(update=updates)
+
+
 def record_wordpress_policy_decisions(batch: WordPressPolicyFocusBatch) -> str:
     """Apply the versioned rule set to every current campaign finding and persist the decisions."""
     ctx = current_run_context.get()
@@ -735,10 +865,12 @@ def record_wordpress_policy_decisions(batch: WordPressPolicyFocusBatch) -> str:
         return f"ERROR: Finding IDs are outside this campaign/pass: {unknown_ids[:20]}"
 
     candidate_by_id = {candidate.finding_id: candidate for candidate in data.candidates}
+    saved_history = _load_saved_history_snapshot(ctx)
     target_vdp_observed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     decisions = []
     for finding_id, finding in findings_by_id.items():
-        candidate = candidate_by_id.get(finding_id) or WordPressPolicyCandidateInput(finding_id=finding_id)
+        raw_candidate = candidate_by_id.get(finding_id) or WordPressPolicyCandidateInput(finding_id=finding_id)
+        candidate = _hydrate_candidate_from_history(raw_candidate, saved_history)
         result = _evaluate(candidate, policy)
         result["positive_axp_precedent_lookup"] = lookup_positive_axp_precedents(
             candidate,

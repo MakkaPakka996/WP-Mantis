@@ -73,8 +73,8 @@ MUTANTS = {
     ],
     "revert_sentinel_host_read": [
         ("tools/sandbox_tools.py",
-         "        if _has_dynamic_sandbox(ctx):\n            try:\n                content_bytes = await _guest_file_reader(ctx.sandbox)(Path(sentinel_path))\n                sentinel_content = content_bytes.decode(\"utf-8\", errors=\"replace\")\n            except FileNotFoundError:\n                pass\n            except Exception as exc:\n                sentinel_read_error = SecretScrubber.scrub(str(exc))",
-         "        if _has_dynamic_sandbox(ctx):\n            try:\n                content_bytes = await _guest_file_reader(ctx.sandbox)(Path(sentinel_path))\n                sentinel_content = content_bytes.decode(\"utf-8\", errors=\"replace\")\n            except FileNotFoundError:\n                pass\n            except Exception as exc:\n                sentinel_read_error = SecretScrubber.scrub(str(exc))\n        if not sentinel_content and Path(sentinel_path).exists():\n            sentinel_content = Path(sentinel_path).read_text(errors=\"replace\")"),
+         "        if _has_dynamic_sandbox(ctx_now):\n            try:\n                content_bytes = await _guest_file_reader(ctx_now.sandbox)(Path(sentinel_path))\n                sentinel_content = content_bytes.decode(\"utf-8\", errors=\"replace\")\n            except FileNotFoundError:\n                pass\n            except Exception as exc:\n                sentinel_read_error = SecretScrubber.scrub(str(exc))",
+         "        if _has_dynamic_sandbox(ctx_now):\n            try:\n                content_bytes = await _guest_file_reader(ctx_now.sandbox)(Path(sentinel_path))\n                sentinel_content = content_bytes.decode(\"utf-8\", errors=\"replace\")\n            except FileNotFoundError:\n                pass\n            except Exception as exc:\n                sentinel_read_error = SecretScrubber.scrub(str(exc))\n        if not sentinel_content and Path(sentinel_path).exists():\n            sentinel_content = Path(sentinel_path).read_text(errors=\"replace\")"),
     ],
     "revert_staging_vcs_and_hardlink": [
         ("core/environments/staging.py",
@@ -335,17 +335,17 @@ MUTANTS = {
     # ---- Slice scoping (Surveyor -> targets_to_scan) ----
     "scope_revert_slice_wiring": [
         ("main.py",
-         "    targets_to_scan, astm, scan_mode = resolve_scan_targets(\n"
-         "        target_path,\n"
-         "        config,\n"
-         "        discovered_files,\n"
-         "        precomputed_astm=precomputed_astm,\n"
-         "        token_budget=resolved_budget.max_tokens,\n"
-         "        db_path=db_path,\n"
-         "        scope_out=scan_scope,\n"
-         "        changed_files_override=changed_files_override,\n"
-         "    )",
-         "    targets_to_scan, astm, scan_mode = [str(target_path)], None, \"whole\"  # MUTATED"),
+         "        targets_to_scan, astm, scan_mode = resolve_scan_targets(\n"
+         "            target_path,\n"
+         "            config,\n"
+         "            discovered_files,\n"
+         "            precomputed_astm=precomputed_astm,\n"
+         "            token_budget=resolved_budget.max_tokens,\n"
+         "            db_path=db_path,\n"
+         "            scope_out=scan_scope,\n"
+         "            changed_files_override=changed_files_override,\n"
+         "        )",
+         "        targets_to_scan, astm, scan_mode = [str(target_path)], None, \"whole\"  # MUTATED"),
     ],
     "scope_revert_slice_containment": [
         ("main.py",
@@ -1241,6 +1241,10 @@ MUTANTS = {
          "            exit_code=exit_code,\n"
          "            sink_symbol=sink_symbol,\n"
          "            sentinel_content=sentinel_content,\n"
+         "            expected_nonce=expected_nonce,\n"
+         "            oracle_content=oracle_content,\n"
+         "            observed_state_changes=observed_state_changes,\n"
+         "            finding_cwe=finding_cwe,\n"
          "        )\n"
          "        if evidence_present:\n"
          "            ctx.sandbox_executed = True",

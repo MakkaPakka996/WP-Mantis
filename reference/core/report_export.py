@@ -39,6 +39,7 @@ from core.database import (
 )
 from core.patchstack_submission import (
     build_patchstack_submission_packet,
+    render_patchstack_english_draft,
     render_patchstack_submission_markdown,
 )
 from core.transcript import has_clipped_text, is_tool_error_response, load_transcript, validate_full_text
@@ -1243,6 +1244,11 @@ def export_run_artifacts(
     )
     submission_packet_json = _json(submission_packet)
     submission_packet_md = render_patchstack_submission_markdown(submission_packet)
+    submission_draft_en_md = (
+        render_patchstack_english_draft(submission_packet)
+        if int((submission_packet.get("summary") or {}).get("ready_to_submit", 0)) > 0
+        else ""
+    )
     if findings or wordpress_policy_focuses:
         record_artifact(
             db_path,
@@ -1260,6 +1266,15 @@ def export_run_artifacts(
             submission_packet_md,
             metadata={"resource": "", "generated_by": "deterministic_export"},
         )
+        if submission_draft_en_md:
+            record_artifact(
+                db_path,
+                run_id,
+                "wordpress_patchstack_submission",
+                "workspace/kb/wordpress/patchstack-submission-draft-en.md",
+                submission_draft_en_md,
+                metadata={"resource": "", "generated_by": "deterministic_export"},
+            )
     history_trace_json = _json(history_trace)
     history_trace_markdown = _history_trace_markdown(history_trace)
     if wordpress_history_reviews:
@@ -2046,6 +2061,10 @@ def export_run_artifacts(
             sidecars["wordpress_patchstack_submission_md"] = _write_sidecar(
                 transcript.with_name("patchstack-submission-packet.md"), submission_packet_md
             )
+            if submission_draft_en_md:
+                sidecars["wordpress_patchstack_draft_en_md"] = _write_sidecar(
+                    transcript.with_name("patchstack-submission-draft-en.md"), submission_draft_en_md
+                )
         for index, note in enumerate(agent_review_notes, 1):
             sidecars[f"agent_review_notes_{index}"] = _write_sidecar(
                 transcript.with_name(f"agent-review-notes-{index}.md"), note["content"]

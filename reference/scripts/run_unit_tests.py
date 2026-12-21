@@ -716,6 +716,45 @@ def _build_child_env(verified_deps: bool) -> dict[str, str]:
     env = dict(os.environ)
     if verified_deps:
         env["_MANTIS_DEPS_VERIFIED"] = "1"
+    # Canonicalize TMPDIR when it traverses a symlink (e.g. macOS /var -> /private/var)
+    # so tempfile paths agree with Path.resolve()/os.path.realpath() inside tests.
+    raw_tmp = env.get("TMPDIR") or tempfile.gettempdir()
+    if raw_tmp:
+        real_tmp = os.path.realpath(raw_tmp)
+        if real_tmp != raw_tmp and os.path.isdir(real_tmp):
+            env["TMPDIR"] = real_tmp
+    if sys.platform == "darwin":
+        path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        # Prefer Homebrew git over Apple Git (/usr/bin/git, which lacks modern
+        # flags such as --ref-format=files), without overriding the active
+        # virtualenv or user-prefixed Python toolchains ahead of /usr/bin.
+        brew_dirs = [
+            d for d in ("/opt/homebrew/bin", "/usr/local/bin")
+            if os.path.isfile(os.path.join(d, "git"))
+        ]
+        if brew_dirs:
+            filtered = [p for p in path_parts if p not in brew_dirs]
+            if "/usr/bin" in filtered:
+                idx = filtered.index("/usr/bin")
+                path_parts = filtered[:idx] + brew_dirs + filtered[idx:]
+            else:
+                path_parts = filtered + brew_dirs
+            py_bin = os.path.dirname(os.path.abspath(sys.executable))
+            if (
+                py_bin
+                and os.path.isdir(py_bin)
+                and py_bin not in ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+                and py_bin not in brew_dirs
+            ):
+                first_brew = min(path_parts.index(d) for d in brew_dirs)
+                if py_bin not in path_parts or path_parts.index(py_bin) > first_brew:
+                    path_parts = [py_bin] + [p for p in path_parts if p != py_bin]
+            env["PATH"] = os.pathsep.join(path_parts)
+    # Keep UTF-8 LC_CTYPE for non-ASCII paths while forcing English messages
+    # from localized tools such as Homebrew git.
+    env.pop("LC_ALL", None)
+    env["LC_MESSAGES"] = "C"
+    env["LANGUAGE"] = "C"
     return env
 
 

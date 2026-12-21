@@ -491,14 +491,18 @@ class CustomToolsTest(unittest.TestCase):
         tool = tools["rows"]
         missing = tmp / "nope" / "knowledge.db"
         ctx = RunContext(db_path=str(missing), run_id="r", target_file=str(tmp), jail_dir=str(tmp))
+        orig_cwd = os.getcwd()
         token = current_run_context.set(ctx)
         try:
+            os.chdir(tmp)
             out = asyncio.run(tool()) if asyncio.iscoroutinefunction(tool) else tool()
+            cwd_db_exists = Path("knowledge.db").exists()
         finally:
+            os.chdir(orig_cwd)
             current_run_context.reset(token)
         self.assertIn("ERROR", str(out))
         self.assertFalse(missing.exists())
-        self.assertFalse(Path("knowledge.db").exists())  # nor one in the cwd
+        self.assertFalse(cwd_db_exists)  # nor one in the cwd
 
     def test_declarative_tool_cannot_comma_join_a_table_off_the_allow_list(self):
         from core.context import RunContext, current_run_context

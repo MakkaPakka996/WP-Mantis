@@ -370,6 +370,27 @@ _WP_ORACLE_REAL_STATE_FIELDS = frozenset(
     }
 )
 _WP_CORE_NOISE_OPTIONS = frozenset({"cron", "doing_cron"})
+_WP_UPLOAD_SINK_CWES = frozenset({"CWE-434", "CWE-22", "CWE-73", "CWE-552"})
+
+
+def _lookup_finding_cwe(ctx: Any, finding_id: Optional[int]) -> str:
+    if ctx is None or finding_id is None:
+        return ""
+    db_path = str(getattr(ctx, "db_path", "") or "").strip()
+    run_id = str(getattr(ctx, "run_id", "") or "").strip()
+    if not db_path:
+        return ""
+    try:
+        from core.database import read_findings
+        from core.paths import resolve_db_path
+
+        rows = read_findings(resolve_db_path(db_path), run_id=run_id or None)
+        for row in rows:
+            if int(row.get("id") or -1) == int(finding_id):
+                return str(row.get("cwe") or "").strip().upper()
+    except Exception:
+        return ""
+    return ""
 
 
 def _is_wp_core_noise_option(target_key: str) -> bool:
@@ -386,29 +407,25 @@ def _verify_wp_oracle_evidence(
     expected_nonce: str,
     sink_symbol: str = "",
     observed_state_changes: Optional[List[Dict[str, Any]]] = None,
+    *,
+    finding_cwe: str = "",
 ) -> Tuple[bool, str]:
     """Channel C: Read-only WordPress runtime oracle verification (fail-closed).
 
-    Requires a per-invocation nonce match against sanitized JSONL emitted by
-    the passive MU-plugin oracle inside the dynamic guest container. When
-    ``sink_symbol`` is specified, a plugin backtrace frame must match it.
+    Requires a per-invocation nonce match AND at least one ``WP_PLUGIN_DIR``
+    stack frame against sanitized JSONL emitted by the passive MU-plugin oracle
+    inside the dynamic guest container. Events with empty ``plugin_frames``
+    (e.g. WordPress Core ``auto-draft`` creation on ``/wp-admin/post-new.php``)
+    never satisfy plugin sink proof. When ``sink_symbol`` is specified, a
+    plugin backtrace frame must match it.
     """
+    _ = observed_state_changes  # Retained in signature for backwards compatibility.
     nonce = str(expected_nonce or "").strip()
     if not oracle_content or len(nonce) < 16:
         return False, ""
 
     sink = str(sink_symbol or "").strip()
-    has_semantic_state_delta = False
-    for item in (observed_state_changes or []):
-        if not isinstance(item, dict):
-            continue
-        if item.get("section") == "application_state":
-            changed = item.get("changed_fields")
-            if isinstance(changed, list):
-                if any(f in _WP_ORACLE_REAL_STATE_FIELDS for f in changed):
-                    has_semantic_state_delta = True
-            else:
-                has_semantic_state_delta = True
+    norm_cwe = str(finding_cwe or "").strip().upper()
 
     for raw_line in oracle_content.splitlines():
         line = raw_line.strip()
@@ -438,8 +455,21 @@ def _verify_wp_oracle_evidence(
         if top_sym:
             frames.add(top_sym)
 
+        if not frames:
+            continue
+
         if event_type in _WP_ORACLE_MUTATION_EVENTS:
-            if event_type in ("option_updated", "option_added") and not frames and _is_wp_core_noise_option(target_key):
+            if event_type in ("option_updated", "option_added") and _is_wp_core_noise_option(target_key):
+                continue
+            if (
+                event_type == "file_uploaded"
+                and not sink
+                and norm_cwe
+                and norm_cwe not in _WP_UPLOAD_SINK_CWES
+            ):
+                # Benign upload plumbing during an HTML/XSS/authz check on an
+                # upload endpoint must not confirm a non-upload finding when
+                # sink_symbol was omitted.
                 continue
             if sink:
                 if _frame_names_sink(frames, sink):
@@ -447,15 +477,10 @@ def _verify_wp_oracle_evidence(
                         True,
                         f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' via plugin frame '{sink}'",
                     )
-            elif frames:
+            else:
                 return (
                     True,
                     f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' with plugin stack frame",
-                )
-            elif has_semantic_state_delta:
-                return (
-                    True,
-                    f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' corroborated by application_state delta",
                 )
         elif event_type in _WP_ORACLE_DISPATCH_EVENTS:
             if sink:
@@ -464,13 +489,31 @@ def _verify_wp_oracle_evidence(
                         True,
                         f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' reaching '{sink}'",
                     )
-            elif frames:
+            elif event_type == "sink_reached":
                 return (
                     True,
                     f"EVIDENCE_PRESENT: WordPress runtime oracle confirmed '{event_type}' with plugin stack frame",
                 )
 
     return False, ""
+
+
+_WP_FORGED_NONCE_RE = re.compile(
+    r"\b(wp_create_nonce|wp_nonce_field|wp_nonce_url)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _detect_wp_forged_nonce_in_command(command: str) -> str:
+    """Return the matched server-side WordPress nonce helper if a PoC mints nonces via WP-CLI/PHP.
+
+    A low-privilege WordPress PoC must obtain any required nonce from an actual
+    HTTP response visible to the claimed attacker role. Calling wp_create_nonce()
+    directly inside WP-CLI/PHP bypasses page/capability reachability and fabricates
+    false-positive dynamic confirmations.
+    """
+    match = _WP_FORGED_NONCE_RE.search(str(command or ""))
+    return match.group(1) if match else ""
 
 
 def check_reached_sink_evidence(
@@ -483,6 +526,7 @@ def check_reached_sink_evidence(
     *,
     oracle_content: str = "",
     observed_state_changes: Optional[List[Dict[str, Any]]] = None,
+    finding_cwe: str = "",
 ) -> Tuple[bool, str]:
     """Deterministically checks whether reached-sink evidence is present per INV-1 and INV-2 invariants.
 
@@ -537,6 +581,7 @@ def check_reached_sink_evidence(
         expected_nonce=expected_nonce,
         sink_symbol=sink_symbol,
         observed_state_changes=observed_state_changes,
+        finding_cwe=finding_cwe,
     )
     if oracle_ok:
         return True, oracle_reason
@@ -555,7 +600,7 @@ def can_write_sandbox_target(ctx: Any, filepath: str = "") -> Tuple[bool, str]:
     """Permits non-workspace target writes only from an explicit patcher stage."""
     if ctx is None:
         return False, (
-            f"Error: Stage context is unavailable; refusing to modify target file '{filepath}'. "
+            f"Error: Permission denied. Stage context is unavailable; refusing to modify target file '{filepath}'. "
             "Target edits require an explicit 'patcher' stage."
         )
     active = str(getattr(ctx, "active_node", "") or "").strip()
@@ -563,7 +608,7 @@ def can_write_sandbox_target(ctx: Any, filepath: str = "") -> Tuple[bool, str]:
         return True, ""
     return (
         False,
-        f"Error: Stage '{active}' is not permitted to modify target file '{filepath}'; "
+        f"Error: Permission denied. Stage '{active}' is not permitted to modify target file '{filepath}'; "
         "only an explicit 'patcher' stage may write outside 'workspace/'. "
         "Store notes and artifacts under 'workspace/'.",
     )
@@ -579,6 +624,7 @@ def _note_dynamic_evidence(
     expected_nonce: str = "",
     oracle_content: str = "",
     observed_state_changes: Optional[List[Dict[str, Any]]] = None,
+    finding_cwe: str = "",
 ) -> None:
     """Sets ctx.sandbox_executed IFF reached-sink evidence is actually present.
 
@@ -621,6 +667,7 @@ def _note_dynamic_evidence(
             expected_nonce=expected_nonce,
             oracle_content=oracle_content,
             observed_state_changes=observed_state_changes,
+            finding_cwe=finding_cwe,
         )
         if evidence_present:
             ctx.sandbox_executed = True
@@ -1472,6 +1519,8 @@ async def _run_sandbox_with_evidence_unlocked(
         except Exception:
             pass
 
+    finding_cwe = _lookup_finding_cwe(ctx_now, finding_id)
+
     # Evaluate Channel-A (sidecar sentinel), Channel-B (sanitizer/crash proof), and
     # Channel-C (nonce-correlated WordPress runtime oracle) even when the sidecar
     # sentinel file could not be read (`r4-sentinel-error-overrides-crash`).
@@ -1484,6 +1533,7 @@ async def _run_sandbox_with_evidence_unlocked(
         timed_out=timed_out,
         oracle_content=oracle_content,
         observed_state_changes=observed_changes,
+        finding_cwe=finding_cwe,
     )
     if sentinel_read_error is not None:
         if evidence_present:
@@ -1495,6 +1545,19 @@ async def _run_sandbox_with_evidence_unlocked(
             reason = (
                 f"EVIDENCE_ABSENT: failed to read sidecar sentinel '{sentinel_path}' "
                 f"from guest sandbox ({sentinel_read_error}) (inconclusive)"
+            )
+
+    if evidence_present and (
+        bool(getattr(ctx_now, "wordpress_audit_profile", False)) or bool(oracle_content)
+    ):
+        forged_nonce_fn = _detect_wp_forged_nonce_in_command(command)
+        if forged_nonce_fn:
+            evidence_present = False
+            reason = (
+                f"EVIDENCE_REJECTED: PoC command invokes server-side WordPress nonce minting "
+                f"({forged_nonce_fn}()); a real attacker must obtain any required nonce from "
+                "an actual HTTP response accessible to the claimed role rather than minting "
+                "it via WP-CLI/PHP."
             )
 
     # This wrapper sees channels the inner run_sandbox cannot: the sidecar sentinel
@@ -1510,6 +1573,7 @@ async def _run_sandbox_with_evidence_unlocked(
             expected_nonce=nonce,
             oracle_content=oracle_content,
             observed_state_changes=observed_changes,
+            finding_cwe=finding_cwe,
         )
     inconclusive_flag = False
     if evidence_present:

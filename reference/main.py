@@ -7077,21 +7077,27 @@ async def pipeline(
         int(fallback_summary.get("terminal_campaigns", 0) or 0),
     )
     fallback_reported_ids: set[int] = set()
-    for fb_target, fb_pass in fallback_summary.get("active_targets") or []:
+    active_fb_targets = fallback_summary.get("active_targets") or []
+    if active_fb_targets:
+        fb_ctx_token = current_run_context.set(base_ctx)
         try:
-            fb_rows = read_findings(
-                db_path,
-                run_id=run_id,
-                status="reported",
-                scope_path=fb_target or None,
-                campaign=fb_target or None,
-                pass_index=fb_pass if total_passes > 1 else None,
-            )
-            for row in fb_rows:
-                if row.get("id") is not None:
-                    fallback_reported_ids.add(int(row["id"]))
-        except Exception:
-            pass
+            for fb_target, fb_pass in active_fb_targets:
+                try:
+                    fb_rows = read_findings(
+                        db_path,
+                        run_id=run_id,
+                        status="reported",
+                        scope_path=fb_target or None,
+                        campaign=fb_target or None,
+                        pass_index=fb_pass if total_passes > 1 else None,
+                    )
+                    for row in fb_rows:
+                        if row.get("id") is not None:
+                            fallback_reported_ids.add(int(row["id"]))
+                except Exception:
+                    pass
+        finally:
+            current_run_context.reset(fb_ctx_token)
 
     _SPEND_REPORT["execution_status"] = (
         "paused" if paused else ("failed" if failures or total_review_incomplete else "completed")

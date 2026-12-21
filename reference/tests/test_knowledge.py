@@ -1038,6 +1038,14 @@ class TestCumulativeRiskPostureReport(unittest.TestCase):
         dst_conn.commit()
         dst_conn.close()
         src_conn.close()
+        # Some SQLite builds (e.g. macOS 3.43) leave an empty -shm file behind
+        # when transitioning a WAL-backed backup to DELETE mode; remove any
+        # setup-time sidecars before freezing the directory so the assertion
+        # below tests strictly whether the read-only query creates sidecars.
+        for suffix in ("-shm", "-wal", "-journal"):
+            sidecar = ro_db + suffix
+            if os.path.exists(sidecar):
+                os.unlink(sidecar)
         os.chmod(ro_db, 0o444)
         os.chmod(ro_dir, 0o555)
         try:

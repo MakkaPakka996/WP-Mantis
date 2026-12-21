@@ -3364,6 +3364,8 @@ def _run_safe_git_command(
     git_env["GIT_TERMINAL_PROMPT"] = "0"
     git_env["GIT_ASKPASS"] = "/usr/bin/false"
     git_env["GIT_SSH_COMMAND"] = "/usr/bin/false"
+    git_env["LC_MESSAGES"] = "C"
+    git_env["LANGUAGE"] = "C"
     effective_timeout = _resolve_git_timeout(timeout)
     try:
         res = subprocess.run(
@@ -3455,6 +3457,8 @@ def _run_safe_git_bytes(
     git_env["GIT_TERMINAL_PROMPT"] = "0"
     git_env["GIT_ASKPASS"] = "/usr/bin/false"
     git_env["GIT_SSH_COMMAND"] = "/usr/bin/false"
+    git_env["LC_MESSAGES"] = "C"
+    git_env["LANGUAGE"] = "C"
     effective_timeout = _resolve_git_timeout(timeout)
     try:
         res = subprocess.run(

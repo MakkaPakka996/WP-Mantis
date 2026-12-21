@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Regression unit tests for the 6 WP-Mantis postmortem engineering fixes.
 
 Designed to run both under the project virtualenv (pytest/unittest) and under a
@@ -411,7 +425,7 @@ class TestWPMantisFixes(unittest.TestCase):
         from tools.wordpress_policy_tools import _evaluate, _policy
 
         policy = _policy()
-        self.assertEqual(policy["policy_version"], "2026.12.17")
+        self.assertEqual(policy["policy_version"], "2026.12.20")
 
         base_kwargs = dict(
             finding_id=10,
@@ -786,6 +800,9 @@ class TestWPMantisFixes(unittest.TestCase):
         self.assertIn("EVIDENCE_PRESENT", reason)
         self.assertIn("save_options", reason)
 
+        # Events with empty plugin_frames (e.g. WordPress Core auto-draft or core
+        # role/option bookkeeping outside WP_PLUGIN_DIR) must fail closed even
+        # when application_state deltas are present.
         oracle_no_frames = json.dumps(
             {
                 "schema": WP_ORACLE_SCHEMA,
@@ -794,7 +811,7 @@ class TestWPMantisFixes(unittest.TestCase):
                 "plugin_frames": [],
             }
         )
-        ok_delta, reason_delta = check_reached_sink_evidence(
+        ok_delta, _reason_delta = check_reached_sink_evidence(
             output="HTTP/1.1 200 OK",
             exit_code=0,
             sink_symbol="",
@@ -802,8 +819,7 @@ class TestWPMantisFixes(unittest.TestCase):
             oracle_content=oracle_no_frames,
             observed_state_changes=[{"section": "application_state", "changed_fields": ["user_roles_sha256"]}],
         )
-        self.assertTrue(ok_delta)
-        self.assertIn("state delta", reason_delta)
+        self.assertFalse(ok_delta)
 
         ctx = SimpleNamespace(sandbox_executed=False)
         _note_dynamic_evidence(
@@ -1482,6 +1498,1103 @@ class TestWPMantisFixes(unittest.TestCase):
             deduped_entry = next(c for c in manifest["candidates"] if c["line_numbers"] == [10, 12])
             self.assertEqual(deduped_entry["severity"], "HIGH")
             self.assertEqual(len(deduped_entry["deduplicated_source_ids"]), 1)
+
+    def test_postmortem_fix5_policy_to_submission_end_to_end_ready_and_blocker_split(self) -> None:
+        from core.patchstack_submission import build_patchstack_submission_packet
+        from core.schemas import WordPressPolicyCandidateInput
+        from tools.wordpress_policy_tools import _evaluate, _policy
+
+        policy = _policy()
+        ready_candidate = WordPressPolicyCandidateInput(
+            finding_id=501,
+            vulnerability_class="sqli",
+            attacker_role="unauthenticated",
+            prerequisite_access="public",
+            confidentiality_impact="high",
+            integrity_impact="none",
+            availability_impact="none",
+            component_publicly_distributed="yes",
+            component_source_unmodified="yes",
+            component_latest_stable="yes",
+            component_updated_within_3_years="yes",
+            wordpress_latest_stable_tested="yes",
+            active_installs=50000,
+            cvss_base_score=9.8,
+            uniqueness_status="unique",
+            attack_complexity="low",
+            near_default_configuration="yes",
+            requires_privileged_nondefault_configuration="no",
+            impact_statement="Unauthenticated SQL injection extracts arbitrary rows.",
+            source_refs=["includes/query.php:44"],
+            evidence_refs=["workspace/.structured/evidence_501.json:1"],
+        )
+        ready_decision = _evaluate(ready_candidate, policy)
+        self.assertEqual(ready_decision["program_eligibility"], "candidate_for_manual_triage")
+
+        admin_candidate = WordPressPolicyCandidateInput(
+            finding_id=502,
+            vulnerability_class="arbitrary_delete",
+            attacker_role="administrator",
+            prerequisite_access="low_cost_discoverable",
+            confidentiality_impact="none",
+            integrity_impact="moderate",
+            availability_impact="none",
+            impact_statement="Admin can delete non-form posts.",
+            source_refs=["includes/class-ajax.php:325-339"],
+            evidence_refs=["workspace/.structured/evidence_502.json:1"],
+        )
+        admin_decision = _evaluate(admin_candidate, policy)
+        self.assertEqual(admin_decision["program_eligibility"], "out_of_scope")
+        self.assertTrue(admin_decision["program_eligibility_blockers"])
+        self.assertTrue(admin_decision["program_eligibility_missing"])
+        for reason in admin_decision["program_eligibility_reasons"]:
+            self.assertNotIn("active installs", reason)
+
+        packet = build_patchstack_submission_packet(
+            run_id="run-e2e-policy",
+            target="/tmp/demo-plugin",
+            findings=[
+                {
+                    "id": 501,
+                    "title": "Unauthenticated SQLi",
+                    "severity": "CRITICAL",
+                    "status": "dynamic_confirmed",
+                    "cwe": "CWE-89",
+                    "filepath": "includes/query.php",
+                    "line_numbers": [44],
+                },
+                {
+                    "id": 502,
+                    "title": "Admin Post Delete",
+                    "severity": "MEDIUM",
+                    "status": "dynamic_confirmed",
+                    "cwe": "CWE-639",
+                    "filepath": "includes/class-ajax.php",
+                    "line_numbers": [325],
+                },
+            ],
+            evidence_by_finding={
+                501: {
+                    "dynamic_confirmed": True,
+                    "evidence_state": "evidence_present",
+                    "output_observed": True,
+                    "observed_state_changes": [{"section": "database"}],
+                },
+                502: {
+                    "dynamic_confirmed": True,
+                    "evidence_state": "evidence_present",
+                    "output_observed": True,
+                    "observed_state_changes": [{"section": "database"}],
+                },
+            },
+            wordpress_policy_focuses=[
+                {
+                    "resource": "plugin",
+                    "payload": {"pass_index": 1, "decisions": [ready_decision, admin_decision]},
+                }
+            ],
+        )
+        by_id = {row["finding_id"]: row for row in packet["submissions"]}
+        self.assertEqual(packet["summary"]["ready_to_submit"], 1)
+        self.assertEqual(by_id[501]["readiness_status"], "ready_to_submit")
+        self.assertTrue(by_id[501]["checklist"]["patchstack_scope_eligible"])
+        self.assertEqual(by_id[502]["readiness_status"], "do_not_submit")
+        blocker_msg = by_id[502]["blockers"][0]["message"]
+        self.assertNotIn("active installs", blocker_msg)
+
+    def test_postmortem_fix6_annotated_line_refs_advance_coverage_progress(self) -> None:
+        from core.context import current_run_context
+        from core.schemas import WordPressEntrypointMatrixInput
+        from tools.wordpress_audit_tools import (
+            WordPressAuditCoverageBatch,
+            get_wordpress_coverage_progress,
+            record_wordpress_audit_coverage,
+        )
+        from tools.wordpress_entrypoint_tools import record_wordpress_entrypoints
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = Path(tmp) / "weforms"
+            (plugin_dir / "assets" / "js").mkdir(parents=True)
+            (plugin_dir / "assets" / "js" / "weforms.js").write_text("// js\n", encoding="utf-8")
+            db_path = str(Path(tmp) / "knowledge.db")
+            init_db(db_path)
+            ctx = SimpleNamespace(
+                db_path=db_path,
+                run_id="cov-annotated-run",
+                target_file=str(plugin_dir),
+                artifact_resource=str(plugin_dir),
+                jail_dir=str(plugin_dir),
+                path_root=str(plugin_dir),
+                group_targets=(),
+                snapshot_id="",
+                active_node="wp_inventory",
+            )
+            tok = current_run_context.set(ctx)
+            try:
+                inv_res = record_wordpress_entrypoints(
+                    WordPressEntrypointMatrixInput.model_validate(
+                        {
+                            "plugin_name": "weForms",
+                            "entrypoints": [
+                                {
+                                    "entrypoint_type": "ajax",
+                                    "trigger": "wp_ajax_nopriv_weforms_frontend_submit",
+                                    "callback": "WeForms_Ajax::handle_frontend_submission",
+                                    "source_refs": ["assets/js/weforms.js:408-428 formSubmit() AJAX call"],
+                                    "authentication": "public",
+                                    "minimum_role": "unauthenticated",
+                                }
+                            ],
+                        }
+                    )
+                )
+                self.assertIn("Recorded 1", inv_res)
+                before = get_wordpress_coverage_progress(ctx)
+                self.assertEqual(before["pending_count"], 5)
+
+                ctx.active_node = "wordpress_coverage_scheduler"
+                ep_id = inv_res.split("IDs: ", 1)[1].split(".")[0].strip()
+                upd_res = record_wordpress_audit_coverage(
+                    WordPressAuditCoverageBatch.model_validate(
+                        {
+                            "updates": [
+                                {
+                                    "entrypoint_id": ep_id,
+                                    "attacker_role": "unauthenticated",
+                                    "perspective": "wordpress_guard_review",
+                                    "status": "reviewed_candidate",
+                                    "evidence_refs": [
+                                        "assets/js/weforms.js:408-428 formSubmit(): swal html(res.error) / window.location = res.redirect_to",
+                                        "`includes/class-form.php:L317-L355` is_submission_open() checks ../ traversal note",
+                                    ],
+                                    "rationale": "Verified annotated line-range citations do not downgrade to unresolved.",
+                                },
+                                {
+                                    "entrypoint_id": ep_id,
+                                    "attacker_role": "unauthenticated",
+                                    "perspective": "blind_discovery",
+                                    "status": "reviewed_no_candidate",
+                                    "evidence_refs": ["assets/js/weforms.js"],
+                                    "rationale": "File-only citation without line numbers must remain unresolved.",
+                                },
+                            ]
+                        }
+                    )
+                )
+                self.assertIn("Recorded 2", upd_res)
+                self.assertIn("1 update(s) were conservatively left unresolved", upd_res)
+                after = get_wordpress_coverage_progress(ctx)
+                self.assertEqual(after["pending_count"], 4)
+                self.assertEqual(after["reviewed_count"], 1)
+
+                bad_res = record_wordpress_audit_coverage(
+                    WordPressAuditCoverageBatch.model_validate(
+                        {
+                            "updates": [
+                                {
+                                    "entrypoint_id": ep_id,
+                                    "attacker_role": "unauthenticated",
+                                    "perspective": "forward_path_review",
+                                    "status": "reviewed_no_candidate",
+                                    "evidence_refs": ["../secret.php:10 leaked"],
+                                    "rationale": "Path traversal citation must be rejected fail-closed.",
+                                }
+                            ]
+                        }
+                    )
+                )
+                self.assertTrue(bad_res.startswith("ERROR:"))
+            finally:
+                current_run_context.reset(tok)
+
+    def test_postmortem_fix7_channel_c_blocks_core_autodraft_and_benign_upload_misattribution(self) -> None:
+        from tools.sandbox_tools import WP_ORACLE_SCHEMA, check_reached_sink_evidence
+
+        nonce = "feedface0123456789abcdef01234567"
+
+        # 1. WordPress Core /wp-admin/post-new.php auto-draft (empty plugin_frames + posts_summary delta)
+        core_autodraft = json.dumps(
+            {
+                "schema": WP_ORACLE_SCHEMA,
+                "nonce": nonce,
+                "event_type": "post_inserted",
+                "target_key": "post:99",
+                "plugin_frames": [],
+            }
+        )
+        ok_auto, _ = check_reached_sink_evidence(
+            output="HTTP/1.1 200 OK",
+            exit_code=0,
+            sink_symbol="",
+            expected_nonce=nonce,
+            oracle_content=core_autodraft,
+            observed_state_changes=[{"section": "application_state", "changed_fields": ["posts_summary"]}],
+            finding_cwe="CWE-862",
+        )
+        self.assertFalse(ok_auto)
+
+        # 2. Benign file_uploaded hook during HTML attribute injection check (CWE-79 / CWE-116, empty sink_symbol)
+        benign_upload = json.dumps(
+            {
+                "schema": WP_ORACLE_SCHEMA,
+                "nonce": nonce,
+                "event_type": "file_uploaded",
+                "target_key": "probe.txt",
+                "plugin_frames": [
+                    {
+                        "file": "weforms/includes/api/class-weforms-uploads-controller.php",
+                        "line": 210,
+                        "symbol": "Weforms_Upload_Controller::upload_file",
+                    }
+                ],
+            }
+        )
+        ok_xss, _ = check_reached_sink_evidence(
+            output='{"success":true,"data":{"html":"<input type=\\"hidden\\">"}}',
+            exit_code=0,
+            sink_symbol="",
+            expected_nonce=nonce,
+            oracle_content=benign_upload,
+            finding_cwe="CWE-79",
+        )
+        self.assertFalse(ok_xss)
+
+        # Real file-upload candidate (CWE-434) still confirms on file_uploaded with plugin stack frame
+        ok_upload, _ = check_reached_sink_evidence(
+            output='{"success":true}',
+            exit_code=0,
+            sink_symbol="",
+            expected_nonce=nonce,
+            oracle_content=benign_upload,
+            finding_cwe="CWE-434",
+        )
+        self.assertTrue(ok_upload)
+
+        # 3. Unscoped ajax_dispatch without sink_symbol must not confirm; scoped sink_symbol confirms
+        ajax_disp = json.dumps(
+            {
+                "schema": WP_ORACLE_SCHEMA,
+                "nonce": nonce,
+                "event_type": "ajax_dispatch",
+                "target_key": "demo_action",
+                "plugin_frames": [{"file": "demo/plugin.php", "line": 12, "symbol": "Demo::on_admin_init"}],
+            }
+        )
+        ok_unscoped_disp, _ = check_reached_sink_evidence(
+            output="HTTP/1.1 200 OK",
+            exit_code=0,
+            sink_symbol="",
+            expected_nonce=nonce,
+            oracle_content=ajax_disp,
+        )
+        self.assertFalse(ok_unscoped_disp)
+        ok_scoped_disp, _ = check_reached_sink_evidence(
+            output="HTTP/1.1 200 OK",
+            exit_code=0,
+            sink_symbol="on_admin_init",
+            expected_nonce=nonce,
+            oracle_content=ajax_disp,
+        )
+        self.assertTrue(ok_scoped_disp)
+
+        # 4. Verify wp-mantis-oracle.php fatal frame extraction helper is wired into shutdown handler
+        oracle_php = (REF_DIR / "scripts" / "wp-mantis-oracle.php").read_text(encoding="utf-8")
+        self.assertIn("wp_mantis_oracle_fatal_plugin_frames", oracle_php)
+        self.assertIn("$fatal_frames", oracle_php)
+
+    def test_review_p1_canonical_filepath_preserves_subdirs_and_deleted_files_without_path_root(self) -> None:
+        from core.database import canonical_filepath, read_risk_scores, record_calibration
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            proj = root / "proj"
+            file_a = proj / "a" / "module.py"
+            file_b = proj / "b" / "module.py"
+            file_a.parent.mkdir(parents=True)
+            file_b.parent.mkdir(parents=True)
+            file_a.write_text("x = 1\n", encoding="utf-8")
+            file_b.write_text("x = 2\n", encoding="utf-8")
+
+            # 1. With cwd == proj and no RunContext/path_root: preserve subdirs and keep 2 risk rows
+            db_in = str(root / "in_cwd.db")
+            init_db(db_in)
+            orig_cwd = os.getcwd()
+            os.chdir(str(proj))
+            try:
+                self.assertEqual(canonical_filepath(str(file_a), target_file=str(file_a)), "a/module.py")
+                self.assertEqual(canonical_filepath(str(file_b), target_file=str(file_b)), "b/module.py")
+                record_calibration(db_in, str(file_a), 8.5, "risk a", run_id="r1")
+                record_calibration(db_in, str(file_b), 4.0, "risk b", run_id="r1")
+                scores = read_risk_scores(db_in, run_id="r1")
+                self.assertEqual({row["filepath"]: row["score"] for row in scores}, {
+                    "a/module.py": 8.5,
+                    "b/module.py": 4.0,
+                })
+                file_a.unlink()
+                self.assertEqual(canonical_filepath(str(file_a), target_file=str(file_a)), "a/module.py")
+            finally:
+                os.chdir(orig_cwd)
+
+            # 2. Outside cwd and no RunContext/path_root: keep full distinct paths (never collapse or empty)
+            file_a.write_text("x = 1\n", encoding="utf-8")
+            other_cwd = root / "elsewhere"
+            other_cwd.mkdir()
+            db_out = str(root / "out_cwd.db")
+            init_db(db_out)
+            os.chdir(str(other_cwd))
+            try:
+                norm_a = canonical_filepath(str(file_a), target_file=str(file_a))
+                norm_b = canonical_filepath(str(file_b), target_file=str(file_b))
+                self.assertEqual(norm_a, str(file_a).replace("\\", "/"))
+                self.assertEqual(norm_b, str(file_b).replace("\\", "/"))
+                self.assertNotEqual(norm_a, norm_b)
+                record_calibration(db_out, str(file_a), 7.5, "risk a", run_id="r2")
+                record_calibration(db_out, str(file_b), 3.0, "risk b", run_id="r2")
+                self.assertEqual(len(read_risk_scores(db_out, run_id="r2")), 2)
+                file_a.unlink()
+                self.assertEqual(
+                    canonical_filepath(str(file_a), target_file=str(file_a)),
+                    str(file_a).replace("\\", "/"),
+                )
+                # Relative raw must not be promoted to an un-relativized absolute host target_file
+                self.assertEqual(canonical_filepath("module.py", target_file=str(file_b)), "module.py")
+                # Virtual directory target_file still relativizes strict descendants
+                self.assertEqual(canonical_filepath("/repo/api/app.py", target_file="/repo"), "api/app.py")
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_review_p2_init_db_creates_missing_parent_dirs_while_connect_stays_fail_closed(self) -> None:
+        import sqlite3
+        from core.database import connect
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            nested_db = root / "runs" / "nested" / "knowledge.db"
+            self.assertFalse(nested_db.parent.exists())
+            init_db(str(nested_db))
+            self.assertTrue(nested_db.is_file())
+
+            # Raw connect() must still fail closed on missing directories (no stray dirs/files)
+            absent_db = root / "never_created" / "sub" / "k.db"
+            with self.assertRaises(sqlite3.OperationalError):
+                connect(str(absent_db))
+            self.assertFalse(absent_db.parent.exists())
+
+            # INV-4 symlink check must run before creating any parent directories
+            outside = root / "outside"
+            outside.mkdir()
+            subdir = root / "sub"
+            subdir.mkdir()
+            link_dir = subdir / "link_escape"
+            os.symlink(str(outside), str(link_dir))
+            escaped_db = link_dir / "nested_evil" / "k.db"
+            with self.assertRaises(PermissionError):
+                init_db(str(escaped_db))
+            self.assertFalse((outside / "nested_evil").exists())
+
+    def test_review_p3_run_unit_tests_child_path_keeps_active_python_ahead_of_homebrew(self) -> None:
+        import importlib.util
+        import shutil
+        from unittest import mock
+
+        runner_path = REF_DIR / "scripts" / "run_unit_tests.py"
+        spec = importlib.util.spec_from_file_location("_test_run_unit_tests_mod", str(runner_path))
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_venv_bin = os.path.join(os.path.realpath(tmp), ".venv", "bin")
+            os.makedirs(fake_venv_bin, exist_ok=True)
+            fake_py = os.path.join(fake_venv_bin, "python")
+            Path(fake_py).write_text("", encoding="utf-8")
+
+            real_isdir = os.path.isdir
+
+            def _fake_isdir(p: str) -> bool:
+                return p in (fake_venv_bin, "/opt/homebrew/bin", "/usr/bin") or real_isdir(p)
+
+            def _fake_isfile(p: str) -> bool:
+                return p == "/opt/homebrew/bin/git"
+
+            with (
+                mock.patch.object(mod.sys, "platform", "darwin"),
+                mock.patch.object(mod.sys, "executable", fake_py),
+                mock.patch.dict(os.environ, {"PATH": "/custom/bin:/usr/bin:/bin"}, clear=False),
+                mock.patch.object(mod.os.path, "isdir", side_effect=_fake_isdir),
+                mock.patch.object(mod.os.path, "isfile", side_effect=_fake_isfile),
+            ):
+                child_env = mod._build_child_env(verified_deps=True)
+                parts = child_env["PATH"].split(os.pathsep)
+                self.assertIn(fake_venv_bin, parts)
+                self.assertIn("/opt/homebrew/bin", parts)
+                self.assertIn("/usr/bin", parts)
+                self.assertLess(parts.index(fake_venv_bin), parts.index("/opt/homebrew/bin"))
+                self.assertLess(parts.index("/opt/homebrew/bin"), parts.index("/usr/bin"))
+
+        if sys.platform == "darwin":
+            live_env = mod._build_child_env(verified_deps=True)
+            py_bin = os.path.dirname(os.path.abspath(sys.executable))
+            if py_bin not in ("/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"):
+                resolved_py3 = shutil.which("python3", path=live_env["PATH"])
+                if resolved_py3 and os.path.exists(os.path.join(py_bin, "python3")):
+                    self.assertEqual(os.path.dirname(os.path.abspath(resolved_py3)), py_bin)
+
+    def test_patchstack_upgrade1_forged_wp_create_nonce_rejected_fail_closed(self) -> None:
+        import asyncio
+        from unittest import mock
+        from core.context import RunContext, current_run_context
+        from tools.sandbox_tools import (
+            WP_ORACLE_SCHEMA,
+            _detect_wp_forged_nonce_in_command,
+            run_sandbox_with_evidence,
+        )
+
+        self.assertEqual(
+            _detect_wp_forged_nonce_in_command("wp eval 'echo wp_create_nonce(\"weforms\");'"),
+            "wp_create_nonce",
+        )
+        self.assertEqual(_detect_wp_forged_nonce_in_command("curl -s http://127.0.0.1/"), "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            db_path = str(root / "verify.db")
+            init_db(db_path)
+            write_findings(
+                db_path,
+                str(root),
+                [
+                    {
+                        "title": "Subscriber form creation missing check_admin",
+                        "filepath": "includes/class-ajax.php",
+                        "line_numbers": [383],
+                        "cwe": "CWE-862",
+                        "severity": "MEDIUM",
+                        "description": "demo",
+                    }
+                ],
+                status="static_confirmed",
+                run_id="run-forged-nonce",
+            )
+            fid = int(read_findings(db_path, run_id="run-forged-nonce")[0]["id"])
+
+            class _FakeDynamicSandbox:
+                def __init__(self) -> None:
+                    self.exec_env: dict[str, str] = {}
+
+                def set_exec_env(self, env: dict[str, str]) -> None:
+                    self.exec_env = dict(env)
+
+                async def read_file(self, path: Path) -> bytes:
+                    if "mantis_wp_oracle" in str(path):
+                        nonce = self.exec_env.get("MANTIS_SENTINEL_NONCE", "")
+                        return (
+                            json.dumps(
+                                {
+                                    "schema": WP_ORACLE_SCHEMA,
+                                    "nonce": nonce,
+                                    "event_type": "post_inserted",
+                                    "target_key": "wpuf_contact_form",
+                                    "plugin_frames": [
+                                        {
+                                            "file": "weforms/includes/class-ajax.php",
+                                            "line": 387,
+                                            "symbol": "WeForms_Ajax::create_form_from_template",
+                                        }
+                                    ],
+                                }
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                    raise FileNotFoundError(str(path))
+
+                async def reset_for_finding(self, finding_id: int) -> dict[str, Any]:
+                    return {"mode": "full-reset-command", "finding_id": finding_id}
+
+                async def write_file(self, path: Path, content: str) -> None:
+                    return None
+
+            ctx = RunContext(
+                jail_dir=str(root),
+                target_file=str(root),
+                db_path=db_path,
+                run_id="run-forged-nonce",
+                sandbox=_FakeDynamicSandbox(),
+                wordpress_audit_profile=True,
+                active_node="reproducer",
+            )
+            tok = current_run_context.set(ctx)
+            try:
+                with mock.patch(
+                    "tools.sandbox_tools._run_sandbox_internal",
+                    new=mock.AsyncMock(return_value=('exit=0\n{"success":true}', False)),
+                ):
+                    forged_res = asyncio.run(
+                        run_sandbox_with_evidence(
+                            command="NONCE=$(wp eval 'echo wp_create_nonce(\"weforms\");'); curl -s http://127.0.0.1/",
+                            sink_symbol="create_form_from_template",
+                            finding_id=fid,
+                        )
+                    )
+                    self.assertFalse(forged_res["evidence_present"])
+                    self.assertIn("EVIDENCE_REJECTED", forged_res["evidence_reason"])
+                    self.assertIn("wp_create_nonce", forged_res["evidence_reason"])
+
+                    clean_res = asyncio.run(
+                        run_sandbox_with_evidence(
+                            command="curl -s -H \"X-Mantis-Nonce: $MANTIS_SENTINEL_NONCE\" http://127.0.0.1/wp-admin/admin-ajax.php",
+                            sink_symbol="create_form_from_template",
+                            finding_id=fid,
+                        )
+                    )
+                    self.assertTrue(clean_res["evidence_present"])
+            finally:
+                current_run_context.reset(tok)
+
+    def test_patchstack_upgrade2_history_handoff_policy_hydration_and_triage_write_file(self) -> None:
+        from core.context import RunContext, current_run_context
+        from core.database import record_artifact
+        from core.patchstack_submission import build_patchstack_submission_packet
+        from core.report_export import _load_wordpress_histories
+        from core.wp_verification import apply_verification_graph
+        from tools.wordpress_policy_tools import record_wordpress_policy_decisions
+
+        raw_wf = json.loads((REF_DIR / "workflow.wordpress.json").read_text(encoding="utf-8"))
+        verify_wf = apply_verification_graph(raw_wf)
+        nodes = {n["id"]: n for n in verify_wf["nodes"]}
+        self.assertIn("write_file", nodes["wp_patchstack_triage"]["tools"])
+        self.assertNotIn("write_file", nodes["reproducer"]["tools"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp)) / "demo-plugin"
+            root.mkdir()
+            (root / "demo-plugin.php").write_text("<?php\n// Version: 2.4.0\n", encoding="utf-8")
+            static_db = str(Path(tmp) / "static.db")
+            verify_db = str(Path(tmp) / "verify.db")
+            init_db(static_db)
+            init_db(verify_db)
+
+            write_findings(
+                static_db,
+                str(root),
+                [
+                    {
+                        "title": "Unauthenticated SQL Injection in lookup_entry",
+                        "filepath": "demo-plugin.php",
+                        "line_numbers": [2],
+                        "cwe": "CWE-89",
+                        "severity": "HIGH",
+                        "description": "Unauthenticated SQL injection via id param.",
+                    }
+                ],
+                status="static_confirmed",
+                run_id="static-hist-run",
+            )
+            history_payload = {
+                "plugin_slug": "demo-plugin",
+                "local_version": "2.4.0",
+                "collected_at": "2026-12-18T00:00:00+00:00",
+                "wordpress_org": {
+                    "status": "checked",
+                    "latest_version": "2.4.0",
+                    "active_installs": 25000,
+                    "last_updated": "2026-11-15 3:00pm GMT",
+                },
+            }
+            record_artifact(
+                static_db,
+                "static-hist-run",
+                "wordpress_history",
+                "workspace/kb/wordpress/plugin-history/demo-plugin-abc.json",
+                json.dumps(history_payload),
+                metadata={"resource": str(root), "plugin_slug": "demo-plugin"},
+            )
+
+            manifest = build_candidate_manifest(static_db, "static-hist-run", str(root), "completed")
+            cloned = clone_manifest_findings(verify_db, manifest, "verify-hist-run", source_db_path=static_db)
+            self.assertEqual(len(cloned), 1)
+            verify_fid = int(cloned[0]["verification_finding_id"])
+
+            # Cloned history must be visible in verify_db
+            histories = _load_wordpress_histories(verify_db, "verify-hist-run")
+            self.assertEqual(len(histories), 1)
+            self.assertEqual(histories[0]["payload"]["wordpress_org"]["active_installs"], 25000)
+
+            # Policy tool must auto-hydrate WordPress.org facts when agent leaves them unknown/None
+            finalize_res = f"{root}#wpverify-finalize"
+            ctx = RunContext(
+                jail_dir=str(root),
+                target_file=str(root),
+                artifact_resource=finalize_res,
+                db_path=verify_db,
+                run_id="verify-hist-run",
+                wordpress_audit_profile=True,
+            )
+            tok = current_run_context.set(ctx)
+            try:
+                res = record_wordpress_policy_decisions(
+                    {
+                        "candidates": [
+                            {
+                                "finding_id": verify_fid,
+                                "vulnerability_class": "sqli",
+                                "attacker_role": "unauthenticated",
+                                "prerequisite_access": "public",
+                                "confidentiality_impact": "high",
+                                "integrity_impact": "high",
+                                "availability_impact": "low",
+                                "near_default_configuration": "yes",
+                                "requires_privileged_nondefault_configuration": "no",
+                                "component_source_unmodified": "yes",
+                                "wordpress_latest_stable_tested": "yes",
+                                "uniqueness_status": "unique",
+                                "source_refs": ["demo-plugin.php:2"],
+                                "evidence_refs": [f"workspace/.structured/evidence_{verify_fid}.json"],
+                            }
+                        ]
+                    }
+                )
+                self.assertTrue(res.startswith("SUCCESS"), res)
+            finally:
+                current_run_context.reset(tok)
+
+            from core.report_export import _load_wordpress_policy_focuses
+
+            focuses = _load_wordpress_policy_focuses(verify_db, "verify-hist-run")
+            decision = focuses[0]["payload"]["decisions"][0]
+            self.assertEqual(decision["active_installs"], 25000)
+            self.assertEqual(decision["component_publicly_distributed"], "yes")
+            self.assertEqual(decision["component_latest_stable"], "yes")
+            self.assertEqual(decision["component_updated_within_3_years"], "yes")
+            self.assertEqual(decision["program_eligibility"], "candidate_for_manual_triage")
+
+            packet = build_patchstack_submission_packet(
+                "verify-hist-run",
+                str(root),
+                read_findings(verify_db, run_id="verify-hist-run"),
+                {verify_fid: {"dynamic_confirmed": True, "evidence_state": "evidence_present", "output_observed": True}},
+                focuses,
+                wordpress_histories=histories,
+            )
+            self.assertEqual(packet["plugin_snapshot"]["active_installs"], 25000)
+            self.assertEqual(packet["summary"]["ready_to_submit"], 1)
+            warn_codes = {w["code"] for w in packet["submissions"][0]["warnings"]}
+            self.assertNotIn("history_snapshot_absent", warn_codes)
+
+    def test_patchstack_upgrade3_candidate_priority_ranks_unauth_high_yield_ahead_of_noise_and_admin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp)) / "plug"
+            root.mkdir()
+            (root / "plug.php").write_text("<?php // demo\n", encoding="utf-8")
+            db_path = str(Path(tmp) / "prio.db")
+            init_db(db_path)
+            write_findings(
+                db_path,
+                str(root),
+                [
+                    {
+                        "title": "Admin-only Stored XSS in settings",
+                        "filepath": "plug.php",
+                        "line_numbers": [1],
+                        "cwe": "CWE-79",
+                        "severity": "MEDIUM",
+                        "description": "Requires administrator-only manage_options capability.",
+                    },
+                    {
+                        "title": "Array input triggers PHP 8 TypeError",
+                        "filepath": "plug.php",
+                        "line_numbers": [1],
+                        "cwe": "CWE-704",
+                        "severity": "LOW",
+                        "description": "Unauthenticated trim(array) fatal error.",
+                    },
+                    {
+                        "title": "Subscriber Stored XSS in profile field",
+                        "filepath": "plug.php",
+                        "line_numbers": [1],
+                        "cwe": "CWE-79",
+                        "severity": "MEDIUM",
+                        "description": "Subscriber writes unescaped script tag.",
+                    },
+                    {
+                        "title": "Unauthenticated Arbitrary File Deletion via unlink",
+                        "filepath": "plug.php",
+                        "line_numbers": [1],
+                        "cwe": "CWE-22",
+                        "severity": "HIGH",
+                        "description": "wp_ajax_nopriv_delete_file passes user path directly to unlink.",
+                    },
+                ],
+                status="static_confirmed",
+                run_id="run-prio",
+            )
+            manifest = build_candidate_manifest(db_path, "run-prio", str(root), "completed")
+            titles = [c["title"] for c in manifest["candidates"]]
+            buckets = [c["priority_bucket"] for c in manifest["candidates"]]
+            self.assertEqual(titles[0], "Unauthenticated Arbitrary File Deletion via unlink")
+            self.assertEqual(titles[1], "Subscriber Stored XSS in profile field")
+            self.assertEqual(buckets[:2], ["patchstack_high_yield", "patchstack_high_yield"])
+            self.assertEqual(buckets[2:], ["low_yield_or_admin_only", "low_yield_or_admin_only"])
+
+    def test_patchstack_upgrade4_screener_offline_scoring_and_axp_library(self) -> None:
+        import importlib.util
+
+        screener_path = REF_DIR / "scripts" / "wp_patchstack_screener.py"
+        spec = importlib.util.spec_from_file_location("_test_wp_patchstack_screener", str(screener_path))
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        cases = mod.load_axp_cases()
+        summary = mod.summarize_axp_library(cases)
+        self.assertGreaterEqual(summary["total_cases"], 1000)
+        self.assertIn("active_vdp", summary["by_vdp"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plug = Path(os.path.realpath(tmp)) / "sample-rich-plugin"
+            plug.mkdir()
+            (plug / "sample-rich-plugin.php").write_text(
+                "<?php\n"
+                "/*\n"
+                " * Plugin Name: Sample Rich Plugin\n"
+                " * Version: 1.2.3\n"
+                " */\n"
+                "add_action('wp_ajax_nopriv_do_thing', 'fn1');\n"
+                "add_action('wp_ajax_nopriv_do_other', 'fn2');\n"
+                "register_rest_route('demo/v1', '/x', ['permission_callback' => '__return_true']);\n"
+                "add_shortcode('demo_box', 'sc1');\n"
+                "$obj = maybe_unserialize($_POST['blob']);\n"
+                "unlink($_POST['path']);\n"
+                "echo $_GET['msg'];\n",
+                encoding="utf-8",
+            )
+            res = mod.screen_plugin_directory(plug, cases=cases, query_wporg=False)
+            self.assertEqual(res["local_version"], "1.2.3")
+            self.assertEqual(res["verdict"], "recommended_high_surface")
+            self.assertEqual(res["surface"]["ajax_nopriv"], 2)
+            self.assertEqual(res["surface"]["rest_public_perm"], 1)
+            self.assertEqual(res["surface"]["shortcodes"], 1)
+            self.assertEqual(res["surface"]["unserialize_sinks"], 1)
+            self.assertEqual(res["surface"]["file_write_delete_sinks"], 1)
+            self.assertEqual(res["surface"]["raw_echo_input"], 1)
+
+    def test_patchstack_upgrade5_surveyor_wordpress_php_outranks_js_bind(self) -> None:
+        from core import surveyor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp)) / "wp-plugin"
+            (root / "assets" / "js").mkdir(parents=True)
+            (root / "includes" / "api").mkdir(parents=True)
+
+            # Frontend jQuery asset with many .bind() calls must NOT be misclassified
+            # as a C network listener outranking PHP REST/AJAX attack surfaces.
+            (root / "assets" / "js" / "ui-widget.js").write_text(
+                "\n".join(f"jQuery(el).bind('click.{i}', handler);" for i in range(40)) + "\n",
+                encoding="utf-8",
+            )
+            (root / "includes" / "api" / "class-rest-controller.php").write_text(
+                "<?php\n"
+                "add_action('wp_ajax_nopriv_export_data', 'export_data');\n"
+                "register_rest_route('demo/v1', '/items', ['permission_callback' => '__return_true']);\n"
+                "function export_data(WP_REST_Request $req) {\n"
+                "    global $wpdb;\n"
+                "    $id = $_POST['id'];\n"
+                "    $row = $wpdb->get_row(\"SELECT * FROM {$wpdb->posts} WHERE ID = \" . $id);\n"
+                "    $obj = maybe_unserialize($_POST['blob']);\n"
+                "    unlink($_POST['path']);\n"
+                "    return $row;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            result = surveyor.survey(str(root), max_slices=4)
+            slices = result["slices"]
+            self.assertGreaterEqual(len(slices), 2)
+            top = slices[0]
+            self.assertEqual(top["root_paths"], ["includes/api"])
+            self.assertNotEqual(top["domain_archetype"], "memory_safety_audit")
+            self.assertNotEqual(top["domain_archetype"], "network_protocol_audit")
+            js_slice = next(s for s in slices if s["root_paths"] == ["assets/js"])
+            self.assertNotEqual(js_slice["domain_archetype"], "network_protocol_audit")
+            self.assertGreater(top["risk_score"], js_slice["risk_score"])
+
+    def test_patchstack_2026_06_01_rules_race_ssrf_and_mvdp_commerce_split(self) -> None:
+        from core.schemas import WordPressPolicyCandidateInput
+        from tools.wordpress_policy_tools import _evaluate, _policy
+
+        policy = _policy()
+        common = dict(
+            attacker_role="subscriber",
+            prerequisite_access="public",
+            confidentiality_impact="moderate",
+            integrity_impact="moderate",
+            availability_impact="none",
+            impact_statement="Verified concrete impact.",
+            source_refs=["plugin.php:10"],
+            evidence_refs=["http-trace.txt"],
+            component_publicly_distributed="yes",
+            component_source_unmodified="yes",
+            component_latest_stable="yes",
+            component_updated_within_3_years="yes",
+            wordpress_latest_stable_tested="yes",
+            uniqueness_status="unique",
+            near_default_configuration="yes",
+            requires_privileged_nondefault_configuration="no",
+            active_installs=10_000,
+            cvss_base_score=7.5,
+        )
+
+        # Race condition rejected outside mVDP even with CVSS >= 7.1
+        race_non_mvdp = _evaluate(
+            WordPressPolicyCandidateInput(
+                finding_id=401,
+                vulnerability_class="race_condition",
+                mvd_program_covered="no",
+                **common,
+            ),
+            policy,
+        )
+        self.assertEqual(race_non_mvdp["program_eligibility"], "out_of_scope")
+        self.assertEqual(race_non_mvdp["focus_decision"], "notes_only")
+
+        # Race condition allowed for mVDP review when CVSS >= 7.1
+        race_mvdp = _evaluate(
+            WordPressPolicyCandidateInput(
+                finding_id=402,
+                vulnerability_class="race_condition",
+                mvd_program_covered="yes",
+                **common,
+            ),
+            policy,
+        )
+        self.assertNotEqual(race_mvdp["program_eligibility"], "out_of_scope")
+
+        # Blind SSRF rejected
+        blind_ssrf = _evaluate(
+            WordPressPolicyCandidateInput(
+                finding_id=403,
+                vulnerability_class="ssrf",
+                mvd_program_covered="no",
+                ssrf_high_impact_proven="no",
+                **common,
+            ),
+            policy,
+        )
+        self.assertEqual(blind_ssrf["program_eligibility"], "out_of_scope")
+        self.assertEqual(blind_ssrf["focus_decision"], "notes_only")
+
+        # Non-blind high-impact SSRF remains eligible
+        full_ssrf = _evaluate(
+            WordPressPolicyCandidateInput(
+                finding_id=404,
+                vulnerability_class="ssrf",
+                mvd_program_covered="no",
+                ssrf_high_impact_proven="yes",
+                security_assets=["credentials_or_tokens"],
+                **common,
+            ),
+            policy,
+        )
+        self.assertEqual(full_ssrf["program_eligibility"], "candidate_for_manual_triage")
+        self.assertEqual(full_ssrf["focus_decision"], "deep_dive")
+
+        # Order/payment BAC/IDOR rejected outside mVDP, allowed inside mVDP
+        order_non_mvdp = _evaluate(
+            WordPressPolicyCandidateInput(
+                finding_id=405,
+                vulnerability_class="bac_idor",
+                security_assets=["paid_order"],
+                mvd_program_covered="no",
+                **common,
+            ),
+            policy,
+        )
+        self.assertEqual(order_non_mvdp["program_eligibility"], "out_of_scope")
+
+        order_mvdp = _evaluate(
+            WordPressPolicyCandidateInput(
+                finding_id=406,
+                vulnerability_class="bac_idor",
+                security_assets=["paid_order"],
+                bac_idor_low_impact_object_only="yes",
+                mvd_program_covered="yes",
+                **common,
+            ),
+            policy,
+        )
+        self.assertNotEqual(order_mvdp["program_eligibility"], "out_of_scope")
+
+    def test_patchstack_2026_submission_cross_file_dedup_wpcli_guard_and_english_draft(self) -> None:
+        from core.patchstack_submission import (
+            build_patchstack_submission_packet,
+            render_patchstack_english_draft,
+            render_patchstack_submission_markdown,
+        )
+
+        findings = [
+            {
+                "id": 501,
+                "title": "Subscriber Stored XSS via Unescaped mpp_media_title() in Single Photo",
+                "severity": "MEDIUM",
+                "status": "dynamic_confirmed",
+                "cwe": "CWE-79",
+                "filepath": "templates/gallery/media/views/photo.php",
+                "line_numbers": [14],
+            },
+            {
+                "id": 502,
+                "title": "Subscriber Stored XSS via Unescaped mpp_media_title() in Reorder View",
+                "severity": "MEDIUM",
+                "status": "dynamic_confirmed",
+                "cwe": "CWE-79",
+                "filepath": "templates/gallery/manage/reorder-media.php",
+                "line_numbers": [26],
+            },
+        ]
+        evidence_by_finding = {
+            501: {
+                "dynamic_confirmed": True,
+                "evidence_present": True,
+                "evidence_state": "evidence_present",
+                "execution_channel": "wp_cli_only",
+                "observation_basis": ["wp_cli_only"],
+            },
+            502: {
+                "dynamic_confirmed": True,
+                "evidence_present": True,
+                "evidence_state": "evidence_present",
+                "execution_channel": "remote_http",
+                "observation_basis": ["http_response", "browser_execution"],
+            },
+        }
+        policy_focuses = [
+            {
+                "resource": "mediapress",
+                "payload": {
+                    "pass_index": 1,
+                    "decisions": [
+                        {
+                            "finding_id": 501,
+                            "vulnerability_class": "xss",
+                            "attacker_role": "subscriber",
+                            "program_eligibility": "candidate_for_manual_triage",
+                            "focus_decision": "deep_dive",
+                            "source_refs": ["templates/gallery/media/views/photo.php:14", "core/media/mpp-media-hooks.php:42-45"],
+                            "impact_statement": "Stored XSS executes on page open.",
+                        },
+                        {
+                            "finding_id": 502,
+                            "vulnerability_class": "xss",
+                            "attacker_role": "subscriber",
+                            "program_eligibility": "candidate_for_manual_triage",
+                            "focus_decision": "deep_dive",
+                            "source_refs": ["templates/gallery/manage/reorder-media.php:26", "core/media/mpp-media-hooks.php:42-45"],
+                            "impact_statement": "Stored XSS executes on page open.",
+                        },
+                    ],
+                },
+            }
+        ]
+        packet = build_patchstack_submission_packet(
+            run_id="run-cross-file",
+            target="/tmp/mediapress",
+            findings=findings,
+            evidence_by_finding=evidence_by_finding,
+            wordpress_policy_focuses=policy_focuses,
+            wordpress_histories=[{"payload": {"plugin_slug": "mediapress", "local_version": "1.6.3", "wordpress_org": {"latest_version": "1.6.3", "active_installs": 3000}}}],
+        )
+        # Cross-file shared root cause mpp_media_title() / shared source ref must be grouped
+        self.assertGreaterEqual(packet["summary"]["potential_duplicate_groups"], 1)
+        cross_groups = [
+            g for g in packet["potential_duplicate_groups"]
+            if g.get("match_basis") == "cross_file_shared_root_cause"
+        ]
+        self.assertTrue(cross_groups)
+        self.assertEqual(cross_groups[0]["finding_ids"], [501, 502])
+
+        by_id = {s["finding_id"]: s for s in packet["submissions"]}
+        # WP-CLI-only finding must be blocked from ready_to_submit
+        self.assertEqual(by_id[501]["readiness_status"], "needs_verification_or_facts")
+        self.assertIn("server_side_only_poc", {b["code"] for b in by_id[501]["blockers"]})
+        # Remote HTTP finding passes
+        self.assertEqual(by_id[502]["readiness_status"], "ready_to_submit")
+
+        md = render_patchstack_submission_markdown(packet)
+        self.assertIn("5 项防封号人工确认", md)
+        self.assertIn("unverified AI assumptions", md)
+
+        draft = render_patchstack_english_draft(packet)
+        self.assertIn("Finding #502", draft)
+        self.assertNotIn("Finding #501", draft)
+        self.assertIn("<= 1.6.3", draft)
+
+        # Fail-closed when nothing is ready_to_submit
+        blocked_packet = build_patchstack_submission_packet(
+            run_id="run-blocked",
+            target="/tmp/mediapress",
+            findings=[findings[0]],
+            evidence_by_finding={501: evidence_by_finding[501]},
+            wordpress_policy_focuses=policy_focuses,
+        )
+        blocked_draft = render_patchstack_english_draft(blocked_packet)
+        self.assertIn("Blocked — Fail-Closed", blocked_draft)
+
+    def test_patchstack_screener_attr_mismatch_nonces_and_companion_ecosystem(self) -> None:
+        import importlib.util
+
+        screener_path = REF_DIR / "scripts" / "wp_patchstack_screener.py"
+        spec = importlib.util.spec_from_file_location("_test_wp_patchstack_screener_v2", str(screener_path))
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plug = Path(os.path.realpath(tmp)) / "demo-gallery"
+            plug.mkdir()
+            (plug / "demo-gallery.php").write_text(
+                "<?php\n"
+                "/*\n"
+                " * Plugin Name: Demo Gallery\n"
+                " * Version: 2.0.1\n"
+                " * Requires Plugins: buddypress\n"
+                " */\n"
+                "$nonce = wp_create_nonce('demo_upload');\n",
+                encoding="utf-8",
+            )
+            (plug / "readme.txt").write_text(
+                "=== Demo Gallery ===\nTags: buddypress, gallery\nStable tag: 2.0.1\n",
+                encoding="utf-8",
+            )
+            (plug / "view.php").write_text(
+                '<img src="a.jpg" alt="<?php demo_media_title(); ?>" />\n'
+                '<img src="b.jpg" title="<?php echo esc_attr( demo_get_media_title() ); ?>" />\n',
+                encoding="utf-8",
+            )
+            res = mod.screen_plugin_directory(plug, cases=[], query_wporg=False)
+            self.assertEqual(res["surface"]["unescaped_attr_template_tags"], 1)
+            self.assertEqual(res["surface"]["frontend_nonce_mint"], 1)
+            self.assertIn("buddypress", res["companion_ecosystems"])
+            self.assertEqual(res["requires_plugins"], ["buddypress"])
+            self.assertTrue(any("buddypress" in n for n in res["notes"]))
+            self.assertTrue(any("HTML 属性" in n for n in res["notes"]))
+            self.assertEqual(mod._install_tier_multiplier(10_000), 1.0)
+            self.assertEqual(mod._install_tier_multiplier(3_000), 0.5)
+            self.assertEqual(mod._install_tier_multiplier(50), 0.0)
 
 
 if __name__ == "__main__":

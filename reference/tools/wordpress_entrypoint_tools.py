@@ -28,7 +28,10 @@ from core.llm_gateway import wrap_untrusted_content
 from core.paths import resolve_db_path
 from core.schemas import WordPressEntrypointMatrixInput
 
-_SOURCE_REF_RE = re.compile(r"^([^:\r\n]+):(\d+)(?:-(\d+))?$")
+_SOURCE_REF_RE = re.compile(
+    r"^`?([^:\r\n`]+?):L?(\d+)(?:-L?(\d+))?`?(?:$|[\s—–,;(\[].*)$",
+    re.DOTALL,
+)
 
 
 def _resource(ctx: Any) -> str:
@@ -40,17 +43,49 @@ def _matrix_path(resource: str) -> str:
     return f"workspace/kb/wordpress/entrypoint-matrix-{suffix}.json"
 
 
-def _safe_ref(value: str) -> bool:
-    text = str(value or "").strip()
-    match = _SOURCE_REF_RE.fullmatch(text)
-    path = match.group(1) if match else text
-    path = path.replace("\\", "/")
+def _is_safe_rel_path(raw_path: str) -> bool:
+    path = str(raw_path or "").strip().replace("\\", "/")
+    if not path or "\r" in path or "\n" in path or "\x00" in path:
+        return False
     return (
-        bool(path)
-        and not path.startswith("/")
+        not path.startswith(("/", "~"))
         and not re.match(r"^[A-Za-z]:", path)
         and all(part not in ("", ".", "..") for part in path.split("/"))
     )
+
+
+def _has_valid_line_ref(value: str) -> bool:
+    match = _SOURCE_REF_RE.match(str(value or "").strip())
+    if not match:
+        return False
+    start = int(match.group(2))
+    end = int(match.group(3)) if match.group(3) is not None else None
+    if start < 1 or (end is not None and end < start):
+        return False
+    return _is_safe_rel_path(match.group(1))
+
+
+def _ref_path_only(value: str) -> str:
+    text = str(value or "").strip()
+    match = _SOURCE_REF_RE.match(text)
+    if match and _is_safe_rel_path(match.group(1)):
+        return match.group(1).strip().replace("\\", "/").removeprefix("./")
+    cleaned = text.strip("`").strip()
+    if _is_safe_rel_path(cleaned):
+        return cleaned.replace("\\", "/").removeprefix("./")
+    head = cleaned.split(None, 1)[0].strip("`") if cleaned else ""
+    return head.replace("\\", "/").removeprefix("./")
+
+
+def _safe_ref(value: str) -> bool:
+    text = str(value or "").strip()
+    if _has_valid_line_ref(text):
+        return True
+    cleaned = text.strip("`").strip()
+    if _is_safe_rel_path(cleaned):
+        return True
+    head = cleaned.split(None, 1)[0].strip("`") if cleaned else ""
+    return bool(head) and ":" not in head and _is_safe_rel_path(head)
 
 
 def _validation_details(exc: Exception) -> str:
@@ -68,7 +103,7 @@ def _validation_details(exc: Exception) -> str:
 
 def _entrypoint_id(resource: str, row: dict[str, Any]) -> str:
     source_paths = sorted({
-        re.sub(r":\d+(?:-\d+)?$", "", str(item))
+        _ref_path_only(str(item))
         for item in row.get("source_refs", [])
     })
     identity = "\0".join((
@@ -141,11 +176,10 @@ def campaign_entrypoint_scope(
             "out_of_scope_entrypoints": len(entrypoints),
         }
 
-    line_suffix = re.compile(r":\d+(?:-\d+)?$")
     scoped: list[dict[str, Any]] = []
     for entry in entrypoints:
         refs = [
-            line_suffix.sub("", str(ref or "")).replace("\\", "/").removeprefix("./")
+            _ref_path_only(str(ref or ""))
             for ref in (entry.get("source_refs") or [])
         ]
         if any(
@@ -232,7 +266,7 @@ def record_wordpress_entrypoints(matrix: WordPressEntrypointMatrixInput) -> str:
     for entry in data.entrypoints:
         row = entry.model_dump()
         row["source_refs"] = sorted(set(ref.strip() for ref in row["source_refs"]))
-        file_only_refs = [ref for ref in row["source_refs"] if not _SOURCE_REF_RE.fullmatch(ref)]
+        file_only_refs = [ref for ref in row["source_refs"] if not _has_valid_line_ref(ref)]
         if file_only_refs:
             warning = "以下引用只有文件路径、没有行号；入口位置需要后续补证：" + ", ".join(file_only_refs[:8])
             row["limitations"] = list(dict.fromkeys([*row.get("limitations", []), warning]))[:30]

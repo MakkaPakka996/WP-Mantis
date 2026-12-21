@@ -696,12 +696,15 @@ class TestUntrustedContentFramingAndScrubbing(unittest.IsolatedAsyncioTestCase):
             "find_callees",
             "get_function_boundary",
             "list_prior_findings",
+            "collect_wordpress_plugin_history",
+            "collect_wordpress_release_diff",
         }
         returns_harness = {
             "write_file",
             "list_files",
             "report_findings",
             "get_findings",
+            "get_evidence_ledger",
             "score_risk",
             "calibrate_finding",
             "record_plan",
@@ -721,6 +724,17 @@ class TestUntrustedContentFramingAndScrubbing(unittest.IsolatedAsyncioTestCase):
             "query_lineage",
             "record_regression_check",
             "get_prior_poc",
+            "record_wordpress_entrypoints",
+            "get_wordpress_entrypoints",
+            "build_wordpress_path_candidates",
+            "get_wordpress_path_candidates",
+            "record_wordpress_audit_coverage",
+            "get_wordpress_audit_coverage",
+            "record_wordpress_policy_decisions",
+            "get_wordpress_policy_decisions",
+            "record_wordpress_history_review",
+            "get_wordpress_history_review",
+            "get_wordpress_history_data",
         }
 
         classified = returns_untrusted | returns_harness

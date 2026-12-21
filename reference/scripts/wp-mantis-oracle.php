@@ -37,7 +37,7 @@ if (!function_exists('wp_mantis_oracle_plugin_frames')) {
     function wp_mantis_oracle_plugin_frames() {
         $frames = array();
         $plugin_dir = defined('WP_PLUGIN_DIR') ? str_replace('\\', '/', rtrim(WP_PLUGIN_DIR, '/\\')) . '/' : '';
-        $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 24);
+        $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 48);
         foreach ($trace as $entry) {
             $file = isset($entry['file']) ? str_replace('\\', '/', (string) $entry['file']) : '';
             if ($plugin_dir !== '' && strpos($file, $plugin_dir) === 0) {
@@ -54,7 +54,7 @@ if (!function_exists('wp_mantis_oracle_plugin_frames')) {
                     );
                 }
             }
-            if (count($frames) >= 12) {
+            if (count($frames) >= 16) {
                 break;
             }
         }
@@ -62,8 +62,66 @@ if (!function_exists('wp_mantis_oracle_plugin_frames')) {
     }
 }
 
+if (!function_exists('wp_mantis_oracle_fatal_plugin_frames')) {
+    function wp_mantis_oracle_fatal_plugin_frames($err) {
+        $frames = array();
+        $plugin_dir = defined('WP_PLUGIN_DIR') ? str_replace('\\', '/', rtrim(WP_PLUGIN_DIR, '/\\')) . '/' : '';
+        if ($plugin_dir === '' || !is_array($err)) {
+            return $frames;
+        }
+        $seen = array();
+        $err_file = isset($err['file']) ? str_replace('\\', '/', (string) $err['file']) : '';
+        $err_line = isset($err['line']) ? (int) $err['line'] : 0;
+        $msg = isset($err['message']) ? (string) $err['message'] : '';
+
+        if ($err_file !== '' && strpos($err_file, $plugin_dir) === 0) {
+            $rel = substr($err_file, strlen($plugin_dir));
+            $sym = basename($rel);
+            if ($msg !== '' && preg_match('/^Uncaught\s+\S+:\s*([A-Za-z0-9_\\\\]+(?:::[A-Za-z0-9_]+|->[A-Za-z0-9_]+)?)\s*\(/', $msg, $um)) {
+                $sym = str_replace('->', '::', $um[1]);
+            }
+            $key = $rel . ':' . $err_line . ':' . $sym;
+            $seen[$key] = true;
+            $frames[] = array(
+                'file' => $rel,
+                'line' => $err_line,
+                'symbol' => $sym,
+            );
+        }
+
+        if ($msg !== '' && preg_match_all('/#\d+\s+([^\r\n(]+)\((\d+)\):\s*([A-Za-z0-9_\\\\{}]+(?:::[A-Za-z0-9_]+|->[A-Za-z0-9_]+)?)\s*\(/', $msg, $matches, PREG_SET_ORDER)) {
+            foreach ($matches as $m) {
+                $fp = str_replace('\\', '/', trim($m[1]));
+                if (strpos($fp, $plugin_dir) !== 0) {
+                    continue;
+                }
+                $rel = substr($fp, strlen($plugin_dir));
+                $ln = (int) $m[2];
+                $sym = str_replace('->', '::', trim($m[3]));
+                if ($sym === '') {
+                    continue;
+                }
+                $key = $rel . ':' . $ln . ':' . $sym;
+                if (isset($seen[$key])) {
+                    continue;
+                }
+                $seen[$key] = true;
+                $frames[] = array(
+                    'file' => $rel,
+                    'line' => $ln,
+                    'symbol' => $sym,
+                );
+                if (count($frames) >= 16) {
+                    break;
+                }
+            }
+        }
+        return $frames;
+    }
+}
+
 if (!function_exists('wp_mantis_oracle_emit')) {
-    function wp_mantis_oracle_emit($event_type, $hook, $target_key = '') {
+    function wp_mantis_oracle_emit($event_type, $hook, $target_key = '', $extra_frames = array()) {
         $nonce = wp_mantis_oracle_nonce();
         if ($nonce === '') {
             return;
@@ -85,6 +143,10 @@ if (!function_exists('wp_mantis_oracle_emit')) {
             }
         }
         $uri = isset($_SERVER['REQUEST_URI']) ? substr((string) $_SERVER['REQUEST_URI'], 0, 240) : '';
+        $plugin_frames = wp_mantis_oracle_plugin_frames();
+        if (is_array($extra_frames) && !empty($extra_frames)) {
+            $plugin_frames = array_slice(array_merge($extra_frames, $plugin_frames), 0, 16);
+        }
         $record = array(
             'schema' => 'wp-mantis-oracle/v1',
             'timestamp' => gmdate('Y-m-d\TH:i:s\Z'),
@@ -95,7 +157,7 @@ if (!function_exists('wp_mantis_oracle_emit')) {
             'actor_user_id' => $user_id,
             'actor_roles' => $roles,
             'request_uri' => $uri,
-            'plugin_frames' => wp_mantis_oracle_plugin_frames(),
+            'plugin_frames' => $plugin_frames,
         );
         $flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
         $line = function_exists('wp_json_encode') ? wp_json_encode($record, $flags) : json_encode($record, $flags);
@@ -185,7 +247,14 @@ register_shutdown_function(function () {
     if (($err['type'] & $fatal_mask) === 0) {
         return;
     }
-    $file = isset($err['file']) ? basename((string) $err['file']) : 'unknown';
+    $raw_file = isset($err['file']) ? str_replace('\\', '/', (string) $err['file']) : '';
+    $plugin_dir = defined('WP_PLUGIN_DIR') ? str_replace('\\', '/', rtrim(WP_PLUGIN_DIR, '/\\')) . '/' : '';
+    if ($plugin_dir !== '' && $raw_file !== '' && strpos($raw_file, $plugin_dir) === 0) {
+        $file_label = substr($raw_file, strlen($plugin_dir));
+    } else {
+        $file_label = $raw_file !== '' ? basename($raw_file) : 'unknown';
+    }
     $line = isset($err['line']) ? (int) $err['line'] : 0;
-    wp_mantis_oracle_emit('php_fatal_error', 'shutdown:fatal', $file . ':' . $line);
+    $fatal_frames = wp_mantis_oracle_fatal_plugin_frames($err);
+    wp_mantis_oracle_emit('php_fatal_error', 'shutdown:fatal', $file_label . ':' . $line, $fatal_frames);
 });

@@ -117,10 +117,6 @@ def connect(db_path: str, timeout: Optional[float] = None,
         except sqlite3.OperationalError:
             conn.close()
             raise
-    if db_path and db_path != ":memory:":
-        parent_dir = os.path.dirname(os.path.abspath(db_path))
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=wait)
     if db_path != ":memory:":
         try:
@@ -215,11 +211,15 @@ _migrated_additive_dbs: set = set()
 
 @contextmanager
 def _db(db_path: str, check_version: bool = True, readonly: bool = False,
-        immutable_snapshot: bool = False):
+        immutable_snapshot: bool = False, create_parent_dir: bool = False):
     # SECURITY (INV-4): every knowledge-database operation funnels through here, so this
     # is where the path is anchored to the installation and refused if it is (or traverses)
     # a symlink. See core.paths.resolve_db_path.
     db_path = resolve_db_path(db_path)
+    if create_parent_dir and not readonly and db_path != ":memory:":
+        parent_dir = os.path.dirname(os.path.abspath(db_path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
     conn = connect(db_path, readonly=readonly, immutable_snapshot=immutable_snapshot)
     conn.row_factory = sqlite3.Row
     try:
@@ -298,16 +298,25 @@ def canonical_filepath(fp: str, target_file: str = "") -> str:
         # every path it anchors ("routes/login.ts" -> "login.ts"). The
         # operator-declared repository root is the only base that can keep
         # the prefix, so when it is set it speaks first.
-        candidates = [path_root, jail_dir]
-        if target_dir and os.path.isabs(target_dir) and os.path.isdir(target_dir):
-            candidates.append(target_dir)
-        candidates.append(os.getcwd().replace("\\", "/"))
-        for base in candidates:
+        candidates: list[tuple[str, bool]] = [(path_root, True), (jail_dir, True)]
+        if target_dir and os.path.isabs(target_dir) and not os.path.isfile(target_dir):
+            # Only allow target_dir to collapse itself (rel == ".") when it is
+            # actually a directory on disk. A file target (existing or deleted)
+            # must never collapse to "" or strip subdirectory prefixes via its
+            # parent directory, while a virtual directory target like "/repo"
+            # can still relativize strict descendants ("/repo/api/app.py").
+            candidates.append((target_dir, os.path.isdir(target_dir)))
+        candidates.append((os.getcwd().replace("\\", "/"), True))
+        for base, allow_self in candidates:
             if base:
                 try:
                     rel = os.path.relpath(path, base).replace("\\", "/")
                     if rel != ".." and not rel.startswith("../"):
-                        return "" if rel == "." else rel
+                        if rel == ".":
+                            if allow_self:
+                                return ""
+                            continue
+                        return rel
                 except Exception:
                     pass
         return path
@@ -342,7 +351,7 @@ def canonical_filepath(fp: str, target_file: str = "") -> str:
             while raw.startswith("./"):
                 raw = raw[2:]
             if not raw:
-                return posixpath.normpath(tf_rel) if (tf_rel and not tf_is_dir) else ""
+                return posixpath.normpath(tf_rel) if (tf_rel and not tf_is_dir and not os.path.isabs(tf_rel)) else ""
         else:
             return posixpath.normpath(raw_rel) if raw_rel else ""
 
@@ -360,7 +369,7 @@ def canonical_filepath(fp: str, target_file: str = "") -> str:
         raw = after_ws
 
     if not raw:
-        return posixpath.normpath(tf_rel) if (tf_rel and not tf_is_dir) else ""
+        return posixpath.normpath(tf_rel) if (tf_rel and not tf_is_dir and not os.path.isabs(tf_rel)) else ""
 
     raw = posixpath.normpath(raw)
     if raw == ".":
@@ -369,7 +378,7 @@ def canonical_filepath(fp: str, target_file: str = "") -> str:
     # If target_file names a concrete file with directory components and raw is its
     # bare basename or a '/'-aligned trailing suffix, promote to tf_rel unless raw
     # already exists as a distinct file at the repository/jail root.
-    if tf_rel and not tf_is_dir and "/" in tf_rel and raw != tf_rel:
+    if tf_rel and not tf_is_dir and not os.path.isabs(tf_rel) and "/" in tf_rel and raw != tf_rel:
         if ("/" not in raw and os.path.basename(tf_rel) == raw) or tf_rel.endswith("/" + raw):
             root_base = path_root or jail_dir
             if "/" not in raw or not root_base or not os.path.isfile(os.path.join(root_base, raw)):
@@ -552,7 +561,7 @@ def init_db(db_path: str):
     # Open from the raw path: _db is the single chokepoint that anchors and
     # symlink-checks every knowledge-database path (INV-4), so init_db must
     # not resolve it a second time and mask that check.
-    with _db(db_path, check_version=False) as conn:
+    with _db(db_path, check_version=False, create_parent_dir=True) as conn:
         cursor = conn.cursor()
         db_row = cursor.execute("PRAGMA database_list").fetchone()
         resolved_target_db = str(db_row[2]) if db_row and db_row[2] else ":memory:"
