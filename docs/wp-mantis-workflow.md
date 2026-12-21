@@ -77,9 +77,9 @@ flowchart TD
 
 ## 独立动态验证图
 
-只有使用 `--verify-manifest` 时，运行器才会编译下面这张内置图。它不属于静态发现图：
-静态候选按清单顺序逐条进入 Reproducer，每条任务拥有独立 finding ID 和沙箱复位；全部候选结束后，
-dispatcher 才进入一次 Patchstack focus、triage 和 Reporter 汇总。
+只有使用 `--verify-manifest` 时，运行器才会编译下面这张内置图。它不属于静态发现图： 静态候选按清单顺序逐条进入
+Reproducer，每条任务拥有独立 finding ID 和沙箱复位；全部候选结束后， dispatcher 才进入一次 Patchstack
+focus、triage 和 Reporter 汇总。
 
 ```mermaid
 flowchart TD
@@ -97,5 +97,6 @@ flowchart TD
 ```
 
 动态运行要求候选清单对应的源码快照未变化、容器内插件目录哈希完全匹配、插件源码所在挂载为只读，并配置 `reset_cmd` 或 `reset_argv`。
-`source_execution_status=completed` 表示候选来自完整静态运行。`failed` 或 `paused` 也可以验证清单中已经形成的候选，但动态报告会保留静态覆盖不完整的警告。
-任一检查失败，运行在执行 PoC 前终止。动态运行不会重复执行静态入口/调用路径扫描，也不会记录静态覆盖。
+`source_execution_status=completed` 表示候选来自完整静态运行。`failed` 或 `paused`
+也可以验证清单中已经形成的候选，但动态报告会保留静态覆盖不完整的警告。 任一检查失败，运行在执行 PoC
+前终止。动态运行不会重复执行静态入口/调用路径扫描，也不会记录静态覆盖。

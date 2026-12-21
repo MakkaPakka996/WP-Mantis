@@ -2,7 +2,8 @@
 
 ## 1. 文档目的
 
-本文记录 WP-Mantis 第一次对 Geo Mashup WordPress 插件进行真实运行时遇到的问题、已经确认的原因、尚未确认的风险，以及下一轮改造顺序。
+本文记录 WP-Mantis 第一次对 Geo Mashup WordPress
+插件进行真实运行时遇到的问题、已经确认的原因、尚未确认的风险，以及下一轮改造顺序。
 
 这份记录的原则是：
 
@@ -13,24 +14,24 @@
 
 ## 2. 本次运行概况
 
-| 项目 | 结果 |
-|---|---|
-| 项目 | WP-Mantis |
-| 目标 | Geo Mashup 1.13.28 |
-| 目标目录 | `/Users/she11f/Desktop/Agent 开发/targets/geo-mashup` |
-| WordPress 地址 | `http://localhost:8088` |
-| PHP | 8.2.31 |
-| 运行模式 | WordPress 专用 workflow，remote container sandbox |
-| 容器 | `wordpress-lab-wp` |
-| 图节点 | 21 |
-| LLM 调用 | 125 |
-| 重试次数 | 0 |
-| 总耗时 | 约 21 分 30 秒 |
-| 退出码 | 0 |
-| 输入 token | 16,117,557 |
-| 输出 token | 316,430 |
-| 缓存命中率 | 92.36% |
-| run id | `028a18f2-8753-4570-983e-5153aec224ed` |
+| 项目           | 结果                                                  |
+| -------------- | ----------------------------------------------------- |
+| 项目           | WP-Mantis                                             |
+| 目标           | Geo Mashup 1.13.28                                    |
+| 目标目录       | `/Users/she11f/Desktop/Agent 开发/targets/geo-mashup` |
+| WordPress 地址 | `http://localhost:8088`                               |
+| PHP            | 8.2.31                                                |
+| 运行模式       | WordPress 专用 workflow，remote container sandbox     |
+| 容器           | `wordpress-lab-wp`                                    |
+| 图节点         | 21                                                    |
+| LLM 调用       | 125                                                   |
+| 重试次数       | 0                                                     |
+| 总耗时         | 约 21 分 30 秒                                        |
+| 退出码         | 0                                                     |
+| 输入 token     | 16,117,557                                            |
+| 输出 token     | 316,430                                               |
+| 缓存命中率     | 92.36%                                                |
+| run id         | `028a18f2-8753-4570-983e-5153aec224ed`                |
 
 原始产物位于：
 
@@ -60,7 +61,8 @@ tee: /run.log: Read-only file system
 "$RUN_DIR/spend.json"    -> /spend.json
 ```
 
-这不是 Mantis 审计失败，而是 shell 在启动程序前就把输出路径解析错了。macOS 不允许普通进程向根目录写文件，所以 `tee` 和 spend report 同时失败。
+这不是 Mantis 审计失败，而是 shell 在启动程序前就把输出路径解析错了。macOS 不允许普通进程向根目录写文件，所以 `tee` 和 spend
+report 同时失败。
 
 ### 修复方式
 
@@ -71,7 +73,8 @@ RUN_DIR="/Users/she11f/Desktop/WP-Mantis/runs/geo-mashup"
 mkdir -p "$RUN_DIR"
 ```
 
-随后所有输出都写入 `$RUN_DIR`。这是后续可视化和复盘的前提，因为缺少 `run.log`、`transcript.jsonl` 或 `spend.json` 会让一次运行无法完整还原。
+随后所有输出都写入 `$RUN_DIR`。这是后续可视化和复盘的前提，因为缺少 `run.log`、`transcript.jsonl` 或
+`spend.json` 会让一次运行无法完整还原。
 
 ## 4. 问题二：workflow overlay 的文件名必须和主 workflow 对应
 
@@ -104,7 +107,8 @@ reference/workflow.wordpress.local.json
 
 ### 结论
 
-“主 workflow + 同名 `.local.json` overlay”是按项目切换模型、容器和测试环境的合理方式。不要把完整的 `nodes` 再复制到 overlay 中，否则可能意外覆盖 WP-Mantis 专用节点。
+“主 workflow + 同名 `.local.json` overlay”是按项目切换模型、容器和测试环境的合理方式。不要把完整的 `nodes` 再复制到
+overlay 中，否则可能意外覆盖 WP-Mantis 专用节点。
 
 ## 5. 问题三：history 阶段被跳过，日志文案容易误导
 
@@ -120,11 +124,13 @@ reference/workflow.wordpress.local.json
 
 ### 源码原因
 
-`reference/core/graph_loader.py` 中的 history skip callback 只要发现 `ctx.sandbox` 不为空就会跳过 history。remote sandbox 也会设置这个字段，因此它被当成了 static-only。
+`reference/core/graph_loader.py` 中的 history skip callback 只要发现 `ctx.sandbox`
+不为空就会跳过 history。remote sandbox 也会设置这个字段，因此它被当成了 static-only。
 
 ### 应该如何理解
 
-这里的 history 是“从 Git 历史、提交记录或变更上下文中读取审计背景”的阶段，不是动态复现阶段。sandbox 是“是否允许工具访问隔离运行环境”的上下文，也不应该被简单当成“纯静态模式”。
+这里的 history 是“从 Git 历史、提交记录或变更上下文中读取审计背景”的阶段，不是动态复现阶段。sandbox
+是“是否允许工具访问隔离运行环境”的上下文，也不应该被简单当成“纯静态模式”。
 
 因此，本次运行的实际含义是：
 
@@ -134,7 +140,8 @@ reference/workflow.wordpress.local.json
 
 ### 修复建议
 
-将 skip 条件改成明确判断 sandbox 类型：只有 `static-only` 时跳过 history；remote 或 gce sandbox 不应因为存在 `ctx.sandbox` 就跳过。日志也应改为：
+将 skip 条件改成明确判断 sandbox 类型：只有 `static-only` 时跳过 history；remote 或 gce sandbox
+不应因为存在 `ctx.sandbox` 就跳过。日志也应改为：
 
 ```text
 Skipped history because sandbox type is static-only.
@@ -206,7 +213,8 @@ runtime_response_captured: NO
 
 ### 原因
 
-当前 Patchstack triage 主要读取 finding 本身和源码分析结果，没有把 `finding_evidence` 证据台账作为同一个输入进行 join。因此它看到了“静态 finding”，却没有看到已经保存的请求、响应、sentinel 或数据库变化。
+当前 Patchstack triage 主要读取 finding 本身和源码分析结果，没有把 `finding_evidence` 证据台账作为同一个输入进行
+join。因此它看到了“静态 finding”，却没有看到已经保存的请求、响应、sentinel 或数据库变化。
 
 ### 应有的数据流
 
@@ -221,7 +229,8 @@ finding
 
 ### 影响
 
-当前 `eligible=0`、`needs_review=[1,2,3,4,5]`、`out_of_scope=[6]` 不能解释为“没有漏洞”。它只能说明 triage 层没有把足够的动态证据组合成 Patchstack 可审查的报告资格。
+当前 `eligible=0`、`needs_review=[1,2,3,4,5]`、`out_of_scope=[6]` 不能解释为“没有漏洞”。它只能说明
+triage 层没有把足够的动态证据组合成 Patchstack 可审查的报告资格。
 
 ## 8. 问题六：DeepSeek reasoning_content 警告很多
 
@@ -237,7 +246,8 @@ DeepSeek thinking mode: assistant message is missing reasoning_content...
 
 ### 判断
 
-它没有让本次运行退出，但说明 provider 适配层在多轮上下文中没有始终保留 DeepSeek thinking mode 需要的 `reasoning_content` 字段。短期影响是噪声和潜在的上下文质量下降；长期可能导致某些阶段的模型回答变短、格式不完整或无法连续推理。
+它没有让本次运行退出，但说明 provider 适配层在多轮上下文中没有始终保留 DeepSeek thinking mode 需要的
+`reasoning_content` 字段。短期影响是噪声和潜在的上下文质量下降；长期可能导致某些阶段的模型回答变短、格式不完整或无法连续推理。
 
 ### 下一步
 
@@ -312,7 +322,8 @@ timeline.jsonl
 
 ### 事实
 
-本次没有 patcher 节点，目标插件源代码目录没有被直接修改。但 remote reproducer 为了验证 finding，仍在 Docker 环境中写入了观测文件、sentinel、PoC 和复现脚本，例如：
+本次没有 patcher 节点，目标插件源代码目录没有被直接修改。但 remote reproducer 为了验证 finding，仍在 Docker
+环境中写入了观测文件、sentinel、PoC 和复现脚本，例如：
 
 ```text
 sentinel_1 ... sentinel_5
@@ -342,14 +353,14 @@ mantis-obs-34.php
 
 ## 12. 第一次运行发现的 finding 概览
 
-| 编号 | 初步问题 | 初步等级 | 动态证据 | 当前结论 |
-|---:|---|---|---|---|
-| 1 | 未登录用户可通过 comment 查询路径读取未批准评论 | HIGH | 有 | 需要独立回归和影响边界确认 |
-| 2 | `template_redirect` 将请求映射到静态方法 | HIGH | 有 | 代码路径成立，DoS 影响仍需量化 |
-| 3 | Subscriber 可枚举 `wp_postmeta.meta_key` | MEDIUM | 有 | 数据暴露范围和实际权限影响需确认 |
-| 4 | 未登录 KML attachment/parent 枚举 | MEDIUM | 有 | 返回 URL 为 404，文件内容泄露尚未证明 |
-| 5 | `sanitize_kml_url()` 允许任意 host | MEDIUM | 有 | URL 反射已观察，XSS/DOM 执行尚未证明 |
-| 6 | 明文 HTTP geocoder endpoint 和 admin email | LOW | 无 | 当前证据不足，triage 标记为 out_of_scope |
+| 编号 | 初步问题                                        | 初步等级 | 动态证据 | 当前结论                                 |
+| ---: | ----------------------------------------------- | -------- | -------- | ---------------------------------------- |
+|    1 | 未登录用户可通过 comment 查询路径读取未批准评论 | HIGH     | 有       | 需要独立回归和影响边界确认               |
+|    2 | `template_redirect` 将请求映射到静态方法        | HIGH     | 有       | 代码路径成立，DoS 影响仍需量化           |
+|    3 | Subscriber 可枚举 `wp_postmeta.meta_key`        | MEDIUM   | 有       | 数据暴露范围和实际权限影响需确认         |
+|    4 | 未登录 KML attachment/parent 枚举               | MEDIUM   | 有       | 返回 URL 为 404，文件内容泄露尚未证明    |
+|    5 | `sanitize_kml_url()` 允许任意 host              | MEDIUM   | 有       | URL 反射已观察，XSS/DOM 执行尚未证明     |
+|    6 | 明文 HTTP geocoder endpoint 和 admin email      | LOW      | 无       | 当前证据不足，triage 标记为 out_of_scope |
 
 ### 例：finding 1 的证据
 
@@ -429,10 +440,12 @@ MANTIS-UNAPPROVED-BODY-35
 - evidence_absent 进入独立证据账本，不会升级为 dynamic_confirmed；
 - reporter 和 Patchstack triage 读取同一个 get_evidence_ledger；
 - 每次动态 sandbox 调用保存 before/after、reset 模式、HTTP healthcheck 和工具响应；
-- 每个 run 自动导出 Markdown、timeline 和环境清理报告；指定 --transcript-out 时会在 transcript 同目录生成普通文件；
+- 每个 run 自动导出 Markdown、timeline 和环境清理报告；指定 --transcript-out 时会在 transcript
+  同目录生成普通文件；
 - DeepSeek Flash 不再接收不适用的 reasoning 参数，并增加 ADK 重复 output 防护。
 
-本轮仍没有伪造“干净快照”：如果没有项目级 reset_cmd/reset_argv，报告会明确说只清理了 Mantis 自己的文件，数据库状态仍未知。这是安全的限制，而不是隐式宣称隔离已经完成。
+本轮仍没有伪造“干净快照”：如果没有项目级 reset_cmd/reset_argv，报告会明确说只清理了 Mantis
+自己的文件，数据库状态仍未知。这是安全的限制，而不是隐式宣称隔离已经完成。
 
 ## 16. 结论
 
@@ -440,4 +453,5 @@ MANTIS-UNAPPROVED-BODY-35
 
 > 动态执行已经能跑，但动态证据、finding 状态、Patchstack triage、报告导出和环境回滚还没有形成闭环。
 
-因此下一步不应该继续盲目增加更多 agent，而应该先修复这条证据闭环。只有做到“每个 finding 都有独立基线、请求/响应和环境变化可追溯、状态由证据驱动、报告可导出”，WP-Mantis 才真正适合用于 WordPress 插件安全审计学习和回归测试。
+因此下一步不应该继续盲目增加更多 agent，而应该先修复这条证据闭环。只有做到“每个 finding
+都有独立基线、请求/响应和环境变化可追溯、状态由证据驱动、报告可导出”，WP-Mantis 才真正适合用于 WordPress 插件安全审计学习和回归测试。
