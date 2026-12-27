@@ -62,6 +62,7 @@ from .wordpress_audit_tools import (
     get_wordpress_path_candidates,
     get_wordpress_audit_coverage,
     record_wordpress_audit_coverage,
+    get_wordpress_fast_audit_bundle,
 )
 from .wordpress_policy_tools import record_wordpress_policy_decisions, get_wordpress_policy_decisions
 
@@ -110,6 +111,7 @@ TOOLS: dict[str, object] = {
     "get_wordpress_path_candidates": get_wordpress_path_candidates,
     "get_wordpress_audit_coverage": get_wordpress_audit_coverage,
     "record_wordpress_audit_coverage": record_wordpress_audit_coverage,
+    "get_wordpress_fast_audit_bundle": get_wordpress_fast_audit_bundle,
     "record_wordpress_policy_decisions": record_wordpress_policy_decisions,
     "get_wordpress_policy_decisions": get_wordpress_policy_decisions,
 }

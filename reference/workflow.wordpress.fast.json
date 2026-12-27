@@ -1,0 +1,49 @@
+{
+  "config": {
+    "wordpress_audit_profile": true,
+    "scan_mode": "whole",
+    "db_path": "knowledge.db",
+    "retry_attempts": 3,
+    "default_model": "vertex_ai/gemini-3.8-flash",
+    "reasoning_effort": "medium",
+    "context_editing_trigger_tokens": 110000,
+    "timeout": 180,
+    "seed_prompt": "Initial Task Input: Run the fast entrypoint-centric Patchstack-2026 WordPress security audit on {filepath}. Use deterministic PHP extraction and risk-tiered clusters to hunt high-impact low-privilege vulnerabilities cleanly without context exhaustion.",
+    "sandbox": {
+      "type": "static-only",
+      "options": {}
+    }
+  },
+  "nodes": [
+    {"id": "structural_index", "type": "agent", "tools": ["read_file", "write_file", "list_files", "run_sandbox"]},
+    {"id": "wp_fast_extract", "type": "agent", "tools": ["read_file", "list_files", "record_wordpress_entrypoints", "build_wordpress_path_candidates"]},
+    {"id": "wp_deep_auditor", "type": "agent", "skill": "wordpress-deep-auditor", "tools": ["get_wordpress_fast_audit_bundle", "read_file", "list_files", "find_symbol", "find_callers", "find_callees", "get_function_boundary", "get_wordpress_entrypoints", "get_wordpress_path_candidates", "get_wordpress_audit_coverage", "record_wordpress_audit_coverage", "report_findings", "get_findings"]},
+    {"id": "wp_cluster_gate", "type": "classifier", "routes": ["more", "done", "exceeded"], "max_visits": 24},
+    {"id": "findings_gate", "type": "classifier", "routes": ["clean"]},
+    {"id": "deduplicator", "type": "agent", "skill": "wordpress-deduplicator", "tools": ["read_file", "list_files", "get_findings", "dedupe_findings"]},
+    {"id": "reviewer", "type": "agent", "skill": "wordpress-fast-reviewer", "output_schema": "ReviewVerdict", "tools": ["read_file", "list_files", "get_findings", "find_symbol", "find_callers", "find_callees", "get_function_boundary"]},
+    {"id": "reviewer_classifier", "type": "classifier", "routes": ["confirmed"]},
+    {"id": "critic", "type": "agent", "skill": "wordpress-fast-critic", "output_schema": "CriticVerdict", "tools": ["read_file", "get_findings", "find_symbol", "find_callers", "find_callees", "get_function_boundary"]},
+    {"id": "critic_classifier", "type": "classifier", "routes": ["viable"]},
+    {"id": "calibrator", "type": "agent", "skill": "wordpress-calibrator", "output_schema": "FindingCalibration", "tools": ["score_risk", "calibrate_finding", "get_findings", "get_evidence_ledger", "read_file", "write_file"]},
+    {"id": "reporter", "type": "agent", "skill": "wordpress-fast-reporter", "tools": ["read_file", "write_file", "get_findings", "get_evidence_ledger", "generate_report", "get_wordpress_audit_coverage", "get_wordpress_policy_decisions"]}
+  ],
+  "edges": [
+    {"from": "START", "to": "structural_index"},
+    {"from": "structural_index", "to": "wp_fast_extract"},
+    {"from": "wp_fast_extract", "to": "wp_deep_auditor"},
+    {"from": "wp_deep_auditor", "to": "wp_cluster_gate"},
+    {"from": "wp_cluster_gate", "to": "wp_deep_auditor", "on": "more"},
+    {"from": "wp_cluster_gate", "to": "findings_gate", "on": ["done", "exceeded"]},
+    {"from": "findings_gate", "to": "deduplicator", "on": "__DEFAULT__"},
+    {"from": "findings_gate", "to": "reporter", "on": "clean"},
+    {"from": "deduplicator", "to": "reviewer"},
+    {"from": "reviewer", "to": "reviewer_classifier"},
+    {"from": "reviewer_classifier", "to": "critic", "on": "confirmed"},
+    {"from": "reviewer_classifier", "to": "calibrator", "on": "__DEFAULT__"},
+    {"from": "critic", "to": "critic_classifier"},
+    {"from": "critic_classifier", "to": "calibrator", "on": "viable"},
+    {"from": "critic_classifier", "to": "reporter", "on": "__DEFAULT__"},
+    {"from": "calibrator", "to": "reporter"}
+  ]
+}

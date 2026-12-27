@@ -340,10 +340,15 @@ def apply_coverage_updates(
         if not update.get("evidence_refs") or not str(update.get("rationale") or "").strip():
             raise ValueError("coverage updates require source references and rationale")
         unit_id = str(update.get("unit_id") or "")
-        if unit_id:
-            if unit_id not in by_unit_id:
-                raise ValueError(f"coverage unit_id '{unit_id}' does not match this worklist")
+        if unit_id and unit_id in by_unit_id:
             unit_index = by_unit_id[unit_id]
+        elif unit_id:
+            # Recover a typoed unit_id ONLY when the full (entrypoint_id,
+            # attacker_role, perspective) triple matches an exact worklist unit.
+            key = (update.get("entrypoint_id"), update.get("attacker_role"), update.get("perspective"))
+            unit_index = index.get(key)
+            if unit_index is None:
+                raise ValueError(f"coverage unit_id '{unit_id}' does not match this worklist")
         else:
             key = (update.get("entrypoint_id"), update.get("attacker_role"), update.get("perspective"))
             unit_index = index.get(key)

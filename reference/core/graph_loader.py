@@ -990,6 +990,76 @@ def create_classifier(node_id: str, routes: list[str], max_visits: int = 1):
                     route="done",
                 )
 
+        if node_id == "wp_cluster_gate":
+            # Deterministic risk-tiered entrypoint cluster queue for fast WP audits.
+            # Each visit to wp_deep_auditor starts with a fresh context and processes
+            # one compact pre-bundled cluster, eliminating 128K context exhaustion.
+            try:
+                from core.context import current_run_context
+                from tools.wordpress_audit_tools import get_wordpress_fast_cluster_progress
+
+                run_ctx = current_run_context.get()
+                if run_ctx is not None:
+                    if hasattr(run_ctx, "wp_fast_visit_cluster_index"):
+                        run_ctx.wp_fast_visit_cluster_index = None
+                    if hasattr(run_ctx, "wp_fast_visit_tool_calls"):
+                        run_ctx.wp_fast_visit_tool_calls = 0
+                progress = get_wordpress_fast_cluster_progress(run_ctx)
+                pending = progress.get("pending_priority_count")
+                dispatched = int(progress.get("dispatched_count") or 0)
+                reviewed = int(progress.get("reviewed_entrypoint_count") or 0)
+                prev_dispatched = ctx.state.get("wp_cluster_dispatched")
+                prev_reviewed = ctx.state.get("wp_cluster_reviewed")
+                stalled = (
+                    prev_dispatched is not None
+                    and dispatched == prev_dispatched
+                    and reviewed == prev_reviewed
+                )
+                if pending == 0:
+                    route = "done"
+                    message = (
+                        f"All {progress.get('priority_clusters', 0)} priority WordPress audit "
+                        "cluster(s) completed. Proceeding to findings review."
+                    )
+                elif pending is None:
+                    route = "done"
+                    message = "Fast cluster queue unavailable. Proceeding to findings review."
+                elif stalled:
+                    route = "done"
+                    message = (
+                        f"Cluster auditor made no progress ({pending} priority cluster(s) remaining). "
+                        "Proceeding to findings review with findings collected so far."
+                    )
+                elif max_visits and visits >= max_visits:
+                    route = "exceeded"
+                    message = (
+                        f"Cluster visit limit ({max_visits}) reached with {pending} priority "
+                        "cluster(s) remaining. Proceeding to findings review."
+                    )
+                else:
+                    route = "more"
+                    message = (
+                        f"Cluster pass {visits} complete ({dispatched} dispatched, "
+                        f"{pending} priority cluster(s) remaining). Starting next cluster in fresh context."
+                    )
+                return adk.Event(
+                    output=message,
+                    state={
+                        state_key: visits,
+                        "wp_cluster_dispatched": dispatched,
+                        "wp_cluster_reviewed": reviewed,
+                        "wp_cluster_progress": progress,
+                    },
+                    route=route,
+                )
+            except Exception as exc:
+                print(f"[wp_cluster_gate] could not read cluster progress: {exc}", file=sys.stderr)
+                return adk.Event(
+                    output="Cluster queue could not be read. Proceeding to findings review.",
+                    state={state_key: visits},
+                    route="done",
+                )
+
         verdict = _parse_verdict_value(node_input, routes)
 
         if verdict is None:
@@ -1514,6 +1584,27 @@ def _make_after_tool_guard_callback(node_id: str, tool_names: Sequence[str] = ()
             steered = _steer(tool_name, args, tool_response)
             if steered is not None:
                 return steered
+            if node_id == "wp_deep_auditor" and str(tool_name or "") in _WP_FAST_EXPLORATION_TOOLS:
+                try:
+                    from core.context import current_run_context
+                    rc_cur = current_run_context.get()
+                    calls_used = int(getattr(rc_cur, "wp_fast_visit_tool_calls", 0) or 0) if rc_cur else 0
+                except Exception:
+                    calls_used = 0
+                if calls_used >= _WP_FAST_EXPLORATION_WARN:
+                    wrap_msg = (
+                        f"\n\n[CLUSTER BUDGET NOTICE] {calls_used}/{_WP_FAST_EXPLORATION_CAP} "
+                        "exploration tool calls used in this single cluster visit. Stop chasing "
+                        "further helpers now—call report_findings (if needed) and "
+                        "record_wordpress_audit_coverage for this cluster, then return your concise summary."
+                    )
+                    if isinstance(tool_response, str) and "[CLUSTER BUDGET NOTICE]" not in tool_response:
+                        return tool_response + wrap_msg
+                    if isinstance(tool_response, dict) and isinstance(tool_response.get("result"), str):
+                        if "[CLUSTER BUDGET NOTICE]" not in tool_response["result"]:
+                            upd = dict(tool_response)
+                            upd["result"] = upd["result"] + wrap_msg
+                            return upd
             return tool_response if changed else None
         except (BudgetExceededError, MantisAuthError, NodeContextExhausted, asyncio.CancelledError):
             raise
@@ -3248,6 +3339,7 @@ HUNTING_STAGES = (
     # slice chosen by Mantis' existing auto/cross-functional planner.
     "wordpress_blind_discovery", "wordpress_reverse_sink",
     "wordpress_coverage_scheduler",
+    "wp_deep_auditor",
 )
 #: Upstream understanding stages addressed by the `TIER_INTENT` repository
 #: documentation & threat-model inventory (non-single-file scans only). Never
@@ -3263,6 +3355,7 @@ REPO_DOCS_STAGES = ("architect", "threat_modeler")
 CONTEXT_STAGES = (
     "architect", "threat_modeler", "planner", "explorer", "researcher", "reviewer", "critic",
     "wordpress_blind_discovery", "wordpress_reverse_sink", "wordpress_coverage_scheduler",
+    "wp_deep_auditor",
 )
 
 
@@ -3442,8 +3535,23 @@ def _make_campaign_directive_before_model_callback(node_id: str):
     return _before_model
 
 
+_WP_FAST_EXPLORATION_TOOLS = frozenset({
+    "read_file", "list_files", "find_symbol", "find_callers", "find_callees",
+    "get_function_boundary", "get_wordpress_entrypoints",
+    "get_wordpress_path_candidates", "get_wordpress_audit_coverage",
+})
+_WP_FAST_EXPLORATION_WARN = 26
+_WP_FAST_EXPLORATION_CAP = 40
+
+
 def _make_active_node_before_tool_callback(node_id: str):
-    """Stamps `ctx.active_node = node_id` before any tool invocation on non-prefix_group agents."""
+    """Stamps `ctx.active_node = node_id` before any tool invocation on non-prefix_group agents.
+
+    For `wp_deep_auditor`, also enforces a soft per-cluster exploration tool cap
+    so one cluster visit can never spin into `node_tool_calls_ceiling` (200) or
+    exhaust the 128K context window while always keeping `report_findings` and
+    `record_wordpress_audit_coverage` unblocked.
+    """
 
     def _before_tool(
         tool: Any = None,
@@ -3451,7 +3559,23 @@ def _make_active_node_before_tool_callback(node_id: str):
         tool_context: Any = None,
         **_kwargs: Any,
     ) -> Optional[dict[str, Any]]:
-        _stamp_active_node(node_id)
+        rc = _stamp_active_node(node_id)
+        if node_id == "wp_deep_auditor" and rc is not None:
+            tool_name = str(getattr(tool, "name", None) or getattr(tool, "__name__", "") or "")
+            if tool_name in _WP_FAST_EXPLORATION_TOOLS:
+                used = int(getattr(rc, "wp_fast_visit_tool_calls", 0) or 0) + 1
+                rc.wp_fast_visit_tool_calls = used
+                if used > _WP_FAST_EXPLORATION_CAP:
+                    return {
+                        "result": (
+                            f"CLUSTER_EXPLORATION_CAP_REACHED ({_WP_FAST_EXPLORATION_CAP}/"
+                            f"{_WP_FAST_EXPLORATION_CAP} exploration calls used in this cluster visit). "
+                            "Do NOT call more read/search tools in this visit. Call report_findings "
+                            "(for any concrete vulnerabilities verified so far) and "
+                            "record_wordpress_audit_coverage for this cluster's entrypoints, then "
+                            "return your concise summary so wp_cluster_gate opens the next cluster in a fresh context."
+                        )
+                    }
         return None
 
     return _before_tool
@@ -4405,6 +4529,43 @@ def create_structural_index_node(node_id: str):
     return node(_build, name=node_id)
 
 
+def create_wp_fast_extract_node(node_id: str):
+    """Deterministic zero-LLM-token WordPress PHP attack-surface extractor & cluster bundler.
+
+    Extracts AJAX, REST, admin_post, shortcode, request-hook, and direct-access PHP
+    entrypoints using Tree-sitter PHP, resolves OOP callbacks and 1-3 hop sinks, and
+    persists canonical `wordpress_entrypoint_matrix`, `wordpress_audit_coverage`,
+    `wordpress_path_candidates`, and compact `wordpress_fast_bundles` artifacts.
+    """
+    async def _extract(ctx: Context, node_input: Any = None):
+        rc = _stamp_active_node(node_id)
+        try:
+            from core.wp_fast_extractor import extract_and_persist_wordpress_fast_surface
+
+            res = await extract_and_persist_wordpress_fast_surface(rc)
+            stats = res.get("stats") or {}
+            tiers = stats.get("tier_counts") or {}
+            summary = (
+                f"WordPress fast extraction {res.get('status', 'ok')}: "
+                f"{stats.get('php_files_scanned', 0)} PHP file(s), "
+                f"{stats.get('entrypoints_extracted', 0)} entrypoint(s) "
+                f"(P0={tiers.get('P0_CRITICAL_SURFACE', 0)}, P1={tiers.get('P1_HIGH_SIGNAL', 0)}, "
+                f"P2={tiers.get('P2_MEDIUM_LOW_PRIV', 0)}, P3={tiers.get('P3_ADMIN_OR_HARDENED', 0)}), "
+                f"{stats.get('scoped_priority_clusters', stats.get('priority_clusters', 0))} priority cluster(s) ready."
+            )
+            print(f"[{node_id}] {summary}", flush=True)
+            return adk.Event(output=summary, route=DEFAULT_ROUTE)
+        except Exception as exc:
+            msg = (
+                f"WordPress fast extraction failed ({type(exc).__name__}: {exc}); "
+                "downstream auditor falls back to manual tools."
+            )
+            print(f"[{node_id}] {msg}", file=sys.stderr, flush=True)
+            return adk.Event(output=msg, route=DEFAULT_ROUTE)
+
+    return node(_extract, name=node_id)
+
+
 def _parse_finding_calibration(
     resp_text: str,
     f_id: int,
@@ -4918,6 +5079,21 @@ def load_raw_workflow_with_overlay(json_path: str, load_local: bool = True) -> t
                 for k in ("name", "nodes", "edges"):
                     if k in local_data:
                         raw_json[k] = local_data[k]
+                # Apply per-node model overrides from config.node_models (e.g.
+                # strong model on wp_deep_auditor/reviewer/critic + fast model
+                # on deduplicator/calibrator/reporter) without duplicating nodes.
+                node_models_map = (
+                    (raw_json.get("config") or {}).get("node_models")
+                    if isinstance(raw_json.get("config"), dict)
+                    else None
+                )
+                if isinstance(node_models_map, dict) and isinstance(raw_json.get("nodes"), list):
+                    for n_item in raw_json["nodes"]:
+                        if isinstance(n_item, dict):
+                            nid = str(n_item.get("id") or "")
+                            ov_model = node_models_map.get(nid)
+                            if isinstance(ov_model, str) and ov_model.strip():
+                                n_item["model"] = ov_model.strip()
                 break
 
     raw_json["_overlay_meta"] = overlay_meta
@@ -5032,7 +5208,7 @@ def validate_workflow_topology(
         # The WordPress coverage gate is a deterministic program-owned
         # classifier. It has explicit complete, stalled and visit-limit exits
         # and deliberately has no model fallback route.
-        if DEFAULT_ROUTE not in used_routes and cid != "wordpress_coverage_gate":
+        if DEFAULT_ROUTE not in used_routes and cid not in ("wordpress_coverage_gate", "wp_cluster_gate"):
             msg = f"Classifier '{cid}' has no '{DEFAULT_ROUTE}' fallback edge."
             if strict_synthesis:
                 errors.append(msg)
@@ -5250,7 +5426,7 @@ def load_workflow_from_json(
     prefix_group_nodes: dict[str, list[AgentNode]] = {}
     prefix_group_reasoning_effort: dict[str, Optional[str]] = {}
     for n_pre in spec.nodes:
-        if not isinstance(n_pre, AgentNode) or n_pre.id == "structural_index":
+        if not isinstance(n_pre, AgentNode) or n_pre.id in ("structural_index", "wp_fast_extract"):
             continue
         n_def_model = (
             _resolve_fast_tier_default(
@@ -5339,6 +5515,13 @@ def load_workflow_from_json(
                 # workflow.json node and topology stay untouched. No model
                 # or tools are built: the stage makes no LLM calls.
                 nodes[node_id] = create_structural_index_node(node_id)
+                node_specs[node_id] = {"type": "agent"}
+                harness_nodes.append({"id": node_id})
+                continue
+            if node_id == "wp_fast_extract":
+                # Deterministic zero-LLM-token WordPress PHP surface extractor
+                # and risk-tiered entrypoint cluster bundler.
+                nodes[node_id] = create_wp_fast_extract_node(node_id)
                 node_specs[node_id] = {"type": "agent"}
                 harness_nodes.append({"id": node_id})
                 continue

@@ -6,6 +6,113 @@
 
 ## [Unreleased]
 
+### WP-Mantis v2 高速入口中心化审计架构：`workflow.wordpress.fast.json` 与零 Token 确定性 PHP 提取器（2026-12-26）
+
+- **零 LLM Token 确定性 PHP 攻击面提取与风险分层打包（`reference/core/wp_fast_extractor.py`）**：
+  - 使用 Tree-sitter PHP 确定性提取 `wp_ajax_nopriv_*`、`wp_ajax_*`、自定义 `*_nopriv_*`、
+    `admin_post_nopriv_*`、`admin_post_*`、`register_rest_route()`（解析构造函数属性与
+    `permission_callback` 源码）、`add_shortcode()`、读取请求超全局变量的生命周期 Hook
+    （`init`/`admin_init`/`template_redirect` 等）以及缺少 `ABSPATH` 保护的直接访问 PHP 脚本。
+  - 支持接口/Trait 常量解析、`$this->helper = new ClassName()` 属性到类绑定、同回调多 Hook 自动合并、 未继承
+    `abstract class` 自动剔除、`wp_create_nonce` 暴露关联、软 Nonce 校验检测、1–3 跳高危 Sink
+    追踪，且绝不因 `nopriv`/公开 REST 函数内部存在正向 `if (current_user_can(...))`
+    分支而将其误降级为高权限入口。
+  - 将入口按 Patchstack 2026 风险分层（`P0_CRITICAL_SURFACE` / `P1_HIGH_SIGNAL` /
+    `P2_MEDIUM_LOW_PRIV` / `P1_ORPHAN_SINK_SWEEP` /
+    `P3_ADMIN_OR_HARDENED`）打包为紧凑源码簇 （`wordpress_fast_bundles`），内嵌带行号的回调与共享
+    callee 源码片段及显式截断标记，同时完整写入规范的
+    `wordpress_entrypoint_matrix`、`wordpress_audit_coverage` 与
+    `wordpress_path_candidates` 工件，无缝兼容现有报告导出与二阶段动态验证清单。
+- **新增精简独立上下文工作流（`reference/workflow.wordpress.fast.json`）与内置工具**：
+  - `reference/core/graph_loader.py` 新增零 Token 确定性节点 `wp_fast_extract` 与防死循环的
+    `wp_cluster_gate` 分类器，并在 `wp_deep_auditor` 上增加单次访问单簇锁
+    （`CLUSTER_ALREADY_DISPATCHED_THIS_VISIT`）与只读探索软上限（26 次提示收口、40 次拦截额外读码但始终放行
+    `report_findings` / `record_wordpress_audit_coverage`），避免单簇追查过多辅助函数触发
+    `node_tool_calls_ceiling` 暂停整轮扫描；`wp_fast_extractor.py` 同步预打包 1 跳权限/Nonce
+    校验辅助函数（如 `validateNonce`/`validatePostAccess`）并将回调预览提升至 180
+    行；`wp_audit_graph.py` 在 `unit_id` 笔误但
+    `(entrypoint_id, attacker_role, perspective)`
+    完全匹配时自动恢复；`reference/tools/wordpress_audit_tools.py` 新增内置工具
+    `get_wordpress_fast_audit_bundle`（总内置工具数 46 → 47，同步更新
+    `reference/README.md`）。
+  - 默认 `scan_mode: "whole"` 整插件单次跑通，彻底去除 6 层 `fork_from` 上下文雪球与冗余文书阶段
+    （`architect`/`threat_modeler`/`planner`/`explorer`/`wp_inventory`
+    等）；`wp_deep_auditor` 每次访问以全新干净上下文审计一个预打包高危簇，有效规避 128K 窗口
+    `NodeContextExhausted`，下游
+    `deduplicator → reviewer → critic → calibrator → reporter`
+    全部独立上下文评审，显著压缩运行耗时与 Token 消耗。
+  - `wp_fast_extractor.py` 扩展支持 Gutenberg `register_block_type` /
+    `register_block_type_from_metadata` 的 `render_callback`、带高危 XSS/注入 Sink
+    的前后台渲染钩子（`the_content`/`comment_text`/`wp_footer`/`admin_notices`
+    等）、属性上下文错配（`wp_kses_post`/`wptexturize` 进 HTML 属性）、未转义 `add_query_arg`
+    反射、关键/动态 `update_option` 及动态 `call_user_func($var)`；同步在
+    `wp_patchstack_screener.py` 补充区块渲染回调与关键选项写入统计。
+  - `workflow.wordpress.fast.json` 的 `reviewer` / `critic` / `reporter`
+    切换为轻量源码优先 Prompt（`wordpress-fast-reviewer` / `wordpress-fast-critic` /
+    `wordpress-fast-reporter`），移除 60K+ 路径候选与覆盖率大 JSON 注入以消除 128K
+    上下文耗尽；`wp_deep_auditor` 聚焦 Patchstack 2026
+    七类可接收硬洞并屏蔽限流/枚举/纯管理员等低危噪声；`graph_loader.py` 新增 `config.node_models` 支持本地
+    overlay 无需复制节点数组即可配置强/快模型混搭。
+  - `WordPressAuditCoverageUpdate.rationale` 对超过 2000 字符的详尽模型说明自动安全截断为
+    `1997 + "..."`，避免强推理模型因说明偏长触发整批覆盖率校验失败。
+  - **真机实跑验证**：使用 `workflow.wordpress.fast.json` + 强/快模型混搭（`qwen3.8-max` 深审/评审 +
+    `deepseek-v4.1-flash` 汇总）在真实插件 `booking-activities 1.19.11` 与
+    `wpDiscuz 7.8.1` 上完成全量实测：`booking-activities` 24/24 优先簇与 `reviewer`/`critic`
+    全部 **0 次 `NodeContextExhausted`**、**`exit_code = 0`** 正常完成并发现深层 `CWE-327`
+    弱熵密钥缺陷；`wpDiscuz 7.8.1` 耗时由旧版 8 小时 14 分钟降至 37 分钟（提速 13.1 倍，Prompt Token 减少
+    94.7%）。
+- **测试与文档**：新增 `reference/tests/test_wp_fast_pipeline.py`（覆盖确定性提取、规范工件兼容、
+  `wp_cluster_gate` 路由及快速工作流加载导出），更新 `WP-MANTIS.md` 补充快速工作流用法。
+
+### WordPress 大插件实跑复盘优化：PHP 切片过滤、跨 Campaign 去重与高频工具报错消除（2026-12-26）
+
+- **WordPress `--scan-mode auto` 聚焦后端 PHP 切片**：`reference/core/depth.py` 在
+  `count_active_security_files()` 与 `plan_depth_batches()` 中新增
+  `wordpress_php_focus` 开关（默认 `False` 保持通用仓库行为不变，`reference/main.py` 在
+  `wordpress_audit_profile` 开启时传入 `True`），避免纯前端 `.js`/`.html` 静态资源单独切出 campaign
+  引发整站重复扫描，同时将 WordPress `languages/` 目录与 `*.l10n.php` 翻译文件纳入低噪声过滤。
+- **跨 Campaign 同根因语义去重与 PHP 路径提升**：`reference/core/wp_verification.py` 的
+  `build_candidate_manifest()` 在保留精确去重的基础上，新增两类保守合并规则：（1）同文件 + 同 CWE 族 +
+  强行号重叠（且符号不冲突）合并；（2）前端 `.js`/`.html` 调用方候选与后端 `.php` 处理器候选命中同一 WordPress
+  action/handler 符号时合并，并自动以 `.php` 后端路径作为规范主条目、保留最高严重度，同时通过排除 `__construct` /
+  `start_el` 等通用方法名与强行号重叠约束防止同文件不同漏洞误合并。
+- **消除实跑高频工具报错与 `wp_inventory` 失控**：
+  - `reference/workflow.wordpress.json` 为 `wordpress_blind_discovery` 与
+    `wordpress_reverse_sink` 开放只读 `get_wordpress_audit_coverage`（继续保持与
+    `get_wordpress_path_candidates` 隔离），便于直接复制稳定 `unit_id`。
+  - `reference/core/prompts.py` 强化服务端 PHP 漏洞 `filepath` 锚定后端 PHP
+    文件、`wp_inventory` 切片收口与工具调用收敛、各阶段 `record_wordpress_audit_coverage` 唯一允许的
+    `perspective` 明确提示、`planner` 的 `workspace/` 路径约束以及 `deduplicator` 显式
+    `duplicate_ids` 约束。
+- **回归测试**：在 `reference/tests/test_wp_mantis_fixes.py` 新增 3 组单元测试覆盖上述改动。
+
+### 源码审计与初筛信号精炼：软 Nonce 校验、Meta 跨请求流、LFI AST 全覆盖与静态降噪（2026-12-21）
+
+- **补齐 `wordpress_audit_tools.py` 关键高危 Sink 与跨请求状态盲区**：
+  - Tree-sitter PHP 词法 Sink 补齐 `include_once_expression`、`require_expression` 与
+    `require_once_expression`（此前仅识别 `include_expression`）；`_SINKS` 扩展覆盖
+    `maybe_unserialize`、`wp_delete_file`、`file_get_contents`、`do_shortcode`（Patchstack
+    2026 明确接收 Unauthenticated/Subscriber/Customer 短代码执行）、`wp_insert_user` /
+    `wp_create_user` / `wp_set_auth_cookie` / `wp_signon` 以及命令执行函数。
+  - 修复 `update_user_meta` / `add_user_meta` / `update_post_meta` /
+    `add_post_meta` 与 `get_user_meta` / `get_post_meta` 的第二参数键名匹配（此前仅匹配第一参数且缺失
+    meta 读取正则，导致跨请求存储型流漏报）。
+  - Nonce 线索识别新增 `check_admin_referer()` 缺权检测及裸调用
+    `check_ajax_referer(..., false)`（`$die=false` 且返回值未检查）的软校验检测，并在
+    `_entrypoint_sink_ranks()` 中将软校验文件提升至最高优先级（`rank=0`）。
+- **精炼 `wp_patchstack_screener.py` 降噪与高信噪比特征**：
+  - 自动过滤无具体子类继承的 `abstract class` 中的 REST/AJAX 注册（常见于免费版遗留的 Pro 基类），单独计入
+    `dead_abstract_entries` 避免拉高攻击面评分。
+  - 过滤仅含静态表前缀（`$wpdb->prefix`/`$wpdb->posts` 等）或 `intval()`/`absint()` 强转的
+    `$wpdb` 查询，减少 `raw_wpdb_sinks` 静态误报噪声。
+  - 新增 `ajax_auth_missing_cap`（Subscriber AJAX 缺权回调计数）、`soft_nonce_checks`、
+    `jsonp_callback_sinks`（`application/javascript` 响应直接输出请求参数）、
+    `do_shortcode_sinks` 及文件约束提示（`upload_mimes` / `sanitize_file_name` /
+    `basename`）。
+- **同步强化 `reference/core/prompts.py` 审计提示与回归测试**：在盲审、逆向 Sink、研究员与对抗评审 Prompt
+  中补充软 Nonce 校验、JSONP JS 上下文转义错配、无子类抽象基类排错、上游 SQL `prepare()` 与文件路径/扩展名约束核查要求，并在
+  `reference/tests/test_wp_mantis_fixes.py` 新增 2 组单元测试。
+
 ### weForms 1.6.31 全量静动态复盘修复：remote 沙箱参数保留、验证库路径丢失、Channel C 探针扩展与覆盖/去重强化（2026-12-18）
 
 - **保留 `--sandbox remote` 覆盖时的本地配置**：`reference/scripts/configure.py` 的

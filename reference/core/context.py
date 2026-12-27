@@ -118,6 +118,9 @@ class RunContext:
     audit_checklist: Optional[str] = None
     # Multi-pass audit tracking (1-indexed; >1 = independent blind repeat pass).
     pass_index: int = 1
+    # Fast WordPress cluster-loop visit state (reset by wp_cluster_gate each pass).
+    wp_fast_visit_cluster_index: Optional[int] = None
+    wp_fast_visit_tool_calls: int = 0
     artifact_resource: str = ""
     reported_in_pass: bool = False
     # True on multi-campaign runs so per-campaign reporter defers to the single

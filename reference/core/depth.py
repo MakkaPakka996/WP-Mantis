@@ -95,7 +95,7 @@ _LOW_SECURITY_NOISE_EXTS = frozenset({
 })
 
 _LOW_SECURITY_NOISE_DIRS = frozenset({
-    "i18n", "locale", "locales", "translations", "l10n",
+    "i18n", "locale", "locales", "translations", "l10n", "languages",
     ".git", ".github", ".claude", ".cursor", ".junie", ".ai", ".vscode", ".idea",
 })
 
@@ -320,7 +320,7 @@ def _file_security_priority(rel_path: str) -> Optional[int]:
         ".eslintrc", ".stylelintrc", ".browserslistrc", ".npmrc",
     ):
         return None
-    if name.endswith((".min.js", ".min.css", ".d.ts.map")):
+    if name.endswith((".min.js", ".min.css", ".d.ts.map", ".l10n.php")):
         return None
     if any(
         tok in name
@@ -373,17 +373,22 @@ def _subsystem_key(rel_path: str) -> str:
     return "/".join(parts[: min(2, len(parts) - 1)])
 
 
+_WORDPRESS_PHP_EXTS = frozenset({".php", ".phtml", ".inc"})
+
+
 def count_active_security_files(
     target_root: Path,
     discovered_files: Sequence[str],
     *,
     include_tier2: bool = False,
+    wordpress_php_focus: bool = False,
 ) -> int:
     """Counts active security-relevant first-party files under `target_root`."""
     from core.structural_index import _source_file_tier
 
     root_real = os.path.realpath(str(target_root)).rstrip("/")
-    count = 0
+    all_count = 0
+    php_count = 0
     for fp in discovered_files:
         try:
             rel = os.path.relpath(os.path.realpath(str(fp)), root_real).replace(os.sep, "/")
@@ -395,8 +400,13 @@ def count_active_security_files(
         if tier >= 3 or (tier == 2 and not include_tier2):
             continue
         if _file_security_priority(rel) is not None:
-            count += 1
-    return count
+            all_count += 1
+            _, ext = os.path.splitext(rel.lower())
+            if ext in _WORDPRESS_PHP_EXTS:
+                php_count += 1
+    if wordpress_php_focus and php_count > 0:
+        return php_count
+    return all_count
 
 
 def plan_depth_batches(
@@ -406,6 +416,7 @@ def plan_depth_batches(
     astm: Optional[dict[str, Any]] = None,
     *,
     total_active_files: Optional[int] = None,
+    wordpress_php_focus: bool = False,
 ) -> list[dict[str, Any]]:
     """Builds deterministic, risk-ranked, subsystem-coherent file batches.
 
@@ -482,6 +493,13 @@ def plan_depth_batches(
         candidates = tier2_entries or fallback_entries
     if not candidates:
         return []
+    if wordpress_php_focus:
+        php_candidates = [
+            entry for entry in candidates
+            if os.path.splitext(entry["rel"].lower())[1] in _WORDPRESS_PHP_EXTS
+        ]
+        if php_candidates:
+            candidates = php_candidates
 
     # Score every candidate file deterministically.
     # For very large repositories (>5,000 candidates), bound lexical reads by

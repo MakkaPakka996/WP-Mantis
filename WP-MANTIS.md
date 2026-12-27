@@ -34,6 +34,42 @@ WordPress 审计现在分成两个独立运行。第一阶段只扫描源码并�
 
 ### 第一阶段：静态发现
 
+#### 方式 A（推荐）：高速入口中心化静态审计（`workflow.wordpress.fast.json`）
+
+针对中大型插件，`workflow.wordpress.fast.json` 使用零 Token 确定性 PHP
+提取节点（`wp_fast_extract`）一次性提取全部 AJAX/REST/Shortcode/直接访问入口并按 Patchstack 2026
+风险分层打包，再由 `wp_deep_auditor` 逐簇在全新干净上下文中深审，最后经独立
+`deduplicator → reviewer → critic → calibrator → reporter` 输出报告与
+`verification-candidates.json`（无 `fork_from` 上下文雪球，显著降低耗时、Token 消耗与 128K
+上下文耗尽风险）：
+
+```zsh
+cd "/Users/she11f/Desktop/WP-Mantis/reference"
+
+TARGET="/path/to/your/wordpress-plugin"
+RUN_DIR="static/runs/plugin-fast-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$RUN_DIR"
+
+./run.sh \
+  "$TARGET" \
+  --workflow "workflow.wordpress.fast.json" \
+  --sandbox static-only \
+  --scan-mode whole \
+  --parallel 1 \
+  --yes \
+  --db "$RUN_DIR/knowledge.db" \
+  --transcript-out "$RUN_DIR/transcript.jsonl" \
+  --spend-report "$RUN_DIR/spend-report.json" \
+  2>&1 | tee "$RUN_DIR/console.log"
+
+printf '%s\n' "${pipestatus[1]}" > "$RUN_DIR/exit-code.txt"
+```
+
+> 如需在 `workflow.wordpress.fast.local.json` 中使用强/快模型混搭，可保留默认快速模型，并仅为
+> `wp_deep_auditor`、`reviewer`、`critic` 节点指定更强推理模型。
+
+#### 方式 B：完整多阶段深度静态审计（`workflow.wordpress.json`）
+
 ```zsh
 cd "/Users/she11f/Desktop/WP-Mantis/reference"
 

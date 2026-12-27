@@ -22,7 +22,7 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.context import current_run_context
 from core.database import read_artifact, record_artifact
@@ -41,6 +41,7 @@ _ENTRYPOINT_PATH = "workspace/kb/wordpress/entrypoint-matrix-current.json"
 _PATH_JSON = "workspace/kb/wordpress/entry-to-sink-candidates.json"
 _PATH_MD = "workspace/kb/wordpress/entry-to-sink-candidates.md"
 _COVERAGE_JSON = "workspace/kb/wordpress/audit-coverage.json"
+_FAST_BUNDLES_JSON = "workspace/kb/wordpress/fast-audit-bundles.json"
 _MAX_SYMBOLS = 50_000
 _MAX_FILES_READ = 2_000
 _MAX_SOURCE_BYTES = 512 * 1024
@@ -57,11 +58,19 @@ _SOURCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _PERSIST_WRITE_RE = re.compile(
-    r"\b(update_option|add_option|update_site_option|set_transient|set_site_transient|update_user_meta|update_post_meta)\s*\(\s*(['\"])([^'\"]+)\2",
+    r"\b(update_option|add_option|update_site_option|set_transient|set_site_transient)\s*\(\s*(['\"])([^'\"]+)\2",
     re.IGNORECASE,
 )
 _PERSIST_READ_RE = re.compile(
     r"\b(get_option|get_site_option|get_transient|get_site_transient|delete_option)\s*\(\s*(['\"])([^'\"]+)\2",
+    re.IGNORECASE,
+)
+_META_WRITE_RE = re.compile(
+    r"\b(update_user_meta|add_user_meta|update_post_meta|add_post_meta)\s*\([^,\n;]+,\s*(['\"])([^'\"]+)\2",
+    re.IGNORECASE,
+)
+_META_READ_RE = re.compile(
+    r"\b(get_user_meta|get_post_meta)\s*\([^,\n;]+,\s*(['\"])([^'\"]+)\2",
     re.IGNORECASE,
 )
 _NONCE_CREATE_RE = re.compile(
@@ -69,7 +78,11 @@ _NONCE_CREATE_RE = re.compile(
     re.IGNORECASE,
 )
 _NONCE_VERIFY_RE = re.compile(
-    r"\b(?:check_ajax_referer\s*\(\s*(['\"])([^'\"]+)\1|wp_verify_nonce\s*\([^,]+,\s*(['\"])([^'\"]+)\3)",
+    r"\b(?:check_ajax_referer\s*\(\s*(['\"])([^'\"]+)\1|check_admin_referer\s*\(\s*(['\"])([^'\"]+)\3|wp_verify_nonce\s*\([^,]+,\s*(['\"])([^'\"]+)\5)",
+    re.IGNORECASE,
+)
+_SOFT_NONCE_VERIFY_RE = re.compile(
+    r"(?m)^[ \t]*check_ajax_referer\s*\(\s*(['\"])([^'\"]+)\1\s*,\s*[^,\n)]+\s*,\s*(?:false|0)\s*\)\s*;",
     re.IGNORECASE,
 )
 _CAPABILITY_CHECK_RE = re.compile(
@@ -80,7 +93,7 @@ _HIGH_RISK_SINK_CLASSES = {
     "code_execution", "deserialization", "file_upload", "file_write",
     "file_delete", "file_read", "wordpress_upload_api", "role_change",
     "identity_or_role_change", "sql_candidate", "sql_query_or_read",
-    "php_file_include_candidate",
+    "php_file_include_candidate", "shortcode_execution",
 }
 _MEDIUM_RISK_SINK_CLASSES = {
     "server_side_request", "persistent_state_write", "output_xss_candidate",
@@ -94,11 +107,14 @@ _SINKS: dict[str, str] = {
     "get_var": "sql_query_or_read",
     "get_col": "sql_query_or_read",
     "unserialize": "deserialization",
+    "maybe_unserialize": "deserialization",
     "move_uploaded_file": "file_upload",
     "file_put_contents": "file_write",
     "fopen": "file_access",
     "unlink": "file_delete",
+    "wp_delete_file": "file_delete",
     "readfile": "file_read",
+    "file_get_contents": "file_read",
     "copy": "file_copy",
     "rename": "file_move",
     "wp_handle_upload": "wordpress_upload_api",
@@ -107,6 +123,10 @@ _SINKS: dict[str, str] = {
     "wp_remote_post": "server_side_request",
     "curl_exec": "server_side_request",
     "wp_update_user": "identity_or_role_change",
+    "wp_insert_user": "identity_or_role_change",
+    "wp_create_user": "identity_or_role_change",
+    "wp_set_auth_cookie": "identity_or_role_change",
+    "wp_signon": "identity_or_role_change",
     "add_user_meta": "identity_or_role_change",
     "update_user_meta": "identity_or_role_change",
     "update_option": "persistent_state_write",
@@ -115,10 +135,19 @@ _SINKS: dict[str, str] = {
     "set_transient": "persistent_state_write",
     "set_site_transient": "persistent_state_write",
     "update_post_meta": "persistent_state_write",
+    "add_post_meta": "persistent_state_write",
     "add_role": "role_change",
     "set_role": "role_change",
     "grant_super_admin": "role_change",
+    "do_shortcode": "shortcode_execution",
     "eval": "code_execution",
+    "assert": "code_execution",
+    "system": "code_execution",
+    "exec": "code_execution",
+    "shell_exec": "code_execution",
+    "passthru": "code_execution",
+    "proc_open": "code_execution",
+    "popen": "code_execution",
 }
 
 _STAGE_PERSPECTIVES = {
@@ -131,6 +160,8 @@ _STAGE_PERSPECTIVES = {
     "researcher": "cross_request_state_review",
     "wordpress_researcher": "cross_request_state_review",
     "wordpress_coverage_scheduler": "*",
+    "wp_deep_auditor": "*",
+    "wordpress_deep_auditor": "*",
 }
 
 
@@ -151,6 +182,16 @@ class WordPressAuditCoverageUpdate(BaseModel):
     status: Literal["reviewed_candidate", "reviewed_no_candidate", "unresolved"]
     evidence_refs: list[str] = Field(min_length=1, max_length=30)
     rationale: str = Field(min_length=8, max_length=2000)
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _clip_verbose_rationale(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if len(stripped) > 2000:
+                return stripped[:1997] + "..."
+            return stripped
+        return value
 
 
 class WordPressAuditCoverageBatch(BaseModel):
@@ -273,12 +314,14 @@ def _md_path_candidates(payload: dict[str, Any]) -> str:
         lines.append("")
     nonce_leads = payload.get("nonce_guard_leads", [])
     if nonce_leads:
-        lines.extend(["## Nonce 仅校验与暴露线索", ""])
+        lines.extend(["## Nonce 仅校验、软校验与暴露线索", ""])
         for item in nonce_leads:
             creators = ", ".join(item.get("creator_refs", [])[:5]) or "未在索引中发现同名 wp_create_nonce"
+            soft_tag = " [软校验未阻断: $die=false 且返回值未检查]" if item.get("soft_nonce_check") else ""
+            cap_note = "同函数含 capability 检查（仍须核查软 nonce 绕过）" if item.get("has_capability_check") else "同函数未见 capability 检查"
             lines.append(
-                f"- action `{item.get('action')}`：校验于 `{item.get('verifier_symbol')}` ({item.get('verifier_ref')})，"
-                f"同函数未见 capability 检查；创建点：{creators}。仅表示静态线索，需复核调用链权限校验与实际影响。"
+                f"- action `{item.get('action')}`{soft_tag}：校验于 `{item.get('verifier_symbol')}` ({item.get('verifier_ref')})，"
+                f"{cap_note}；创建点：{creators}。仅表示静态线索，需复核调用链权限校验与实际影响。"
             )
         lines.append("")
     lines.extend(["## 未覆盖与限制", "", f"- {payload.get('coverage_boundary', '')}"])
@@ -411,12 +454,16 @@ async def _read_source_observations(
                     stack = [tree.root_node]
                     while stack:
                         node = stack.pop()
-                        sink_class = {
-                            "echo_statement": "output_xss_candidate",
-                            "print_intrinsic": "output_xss_candidate",
-                            "include_expression": "php_file_include_candidate",
+                        sink_meta = {
+                            "echo_statement": ("output_xss_candidate", "echo"),
+                            "print_intrinsic": ("output_xss_candidate", "print"),
+                            "include_expression": ("php_file_include_candidate", "include"),
+                            "include_once_expression": ("php_file_include_candidate", "include_once"),
+                            "require_expression": ("php_file_include_candidate", "require"),
+                            "require_once_expression": ("php_file_include_candidate", "require_once"),
                         }.get(node.type)
-                        if sink_class:
+                        if sink_meta:
+                            sink_class, callee_label = sink_meta
                             line = node.start_point[0] + 1
                             owners = [
                                 candidate for candidate in symbols_by_file.get(rel, [])
@@ -433,11 +480,7 @@ async def _read_source_observations(
                             if owner:
                                 lexical_sinks.append({
                                     "caller_id": str(owner.get("symbol_id") or ""),
-                                    "callee_name": {
-                                        "echo_statement": "echo",
-                                        "print_intrinsic": "print",
-                                        "include_expression": "include",
-                                    }[node.type],
+                                    "callee_name": callee_label,
                                     "sink_class": sink_class,
                                     "file_path": rel,
                                     "line": line,
@@ -460,13 +503,30 @@ async def _read_source_observations(
                 observations.setdefault(sid, []).append({"kind": kind, "file_path": rel, "line": line, "marker": match.group(0)[:100]})
         for match in _PERSIST_WRITE_RE.finditer(excerpt):
             line = start + excerpt[:match.start()].count("\n")
-            writes.setdefault((match.group(1).lower(), match.group(3)), []).append({"symbol_id": sid, "ref": f"{rel}:{line}"})
+            raw_write = match.group(1).lower()
+            norm_write = "update_option" if raw_write == "add_option" else raw_write
+            writes.setdefault((norm_write, match.group(3)), []).append({"symbol_id": sid, "ref": f"{rel}:{line}"})
         for match in _PERSIST_READ_RE.finditer(excerpt):
             line = start + excerpt[:match.start()].count("\n")
             read_name = match.group(1).lower()
-            write_kind = {"get_option": "update_option", "get_site_option": "update_site_option", "get_transient": "set_transient", "get_site_transient": "set_site_transient"}.get(read_name)
+            write_kind = {
+                "get_option": "update_option",
+                "get_site_option": "update_site_option",
+                "get_transient": "set_transient",
+                "get_site_transient": "set_site_transient",
+            }.get(read_name)
             if write_kind:
                 reads.setdefault((write_kind, match.group(3)), []).append({"symbol_id": sid, "ref": f"{rel}:{line}"})
+        for match in _META_WRITE_RE.finditer(excerpt):
+            line = start + excerpt[:match.start()].count("\n")
+            raw_meta = match.group(1).lower()
+            norm_meta = "update_user_meta" if "user_meta" in raw_meta else "update_post_meta"
+            writes.setdefault((norm_meta, match.group(3)), []).append({"symbol_id": sid, "ref": f"{rel}:{line}"})
+        for match in _META_READ_RE.finditer(excerpt):
+            line = start + excerpt[:match.start()].count("\n")
+            read_meta = match.group(1).lower()
+            norm_meta = "update_user_meta" if "user_meta" in read_meta else "update_post_meta"
+            reads.setdefault((norm_meta, match.group(3)), []).append({"symbol_id": sid, "ref": f"{rel}:{line}"})
         has_cap_check = bool(_CAPABILITY_CHECK_RE.search(excerpt))
         sym_name = str(symbol.get("qualified_name") or symbol.get("name") or sid)
         for match in _NONCE_CREATE_RE.finditer(excerpt):
@@ -478,16 +538,32 @@ async def _read_source_observations(
                 "ref": f"{rel}:{line}",
                 "has_capability_check_in_creator": has_cap_check,
             })
+        soft_lines: set[tuple[str, int]] = set()
+        for match in _SOFT_NONCE_VERIFY_RE.finditer(excerpt):
+            line = start + excerpt[:match.start()].count("\n")
+            action = match.group(2) or ""
+            if action:
+                soft_lines.add((action, line))
+                nonce_only_verifiers.append({
+                    "action": action,
+                    "verifier_symbol_id": sid,
+                    "verifier_symbol": sym_name,
+                    "verifier_ref": f"{rel}:{line}",
+                    "soft_nonce_check": True,
+                    "has_capability_check": has_cap_check,
+                })
         if not has_cap_check:
             for match in _NONCE_VERIFY_RE.finditer(excerpt):
                 line = start + excerpt[:match.start()].count("\n")
-                action = match.group(2) or match.group(4) or ""
-                if action:
+                action = match.group(2) or match.group(4) or match.group(6) or ""
+                if action and (action, line) not in soft_lines:
                     nonce_only_verifiers.append({
                         "action": action,
                         "verifier_symbol_id": sid,
                         "verifier_symbol": sym_name,
                         "verifier_ref": f"{rel}:{line}",
+                        "soft_nonce_check": False,
+                        "has_capability_check": False,
                     })
     stateful = []
     for (kind, key), writer_rows in writes.items():
@@ -504,13 +580,25 @@ async def _read_source_observations(
         seen_nonce_leads.add(key)
         creators = nonce_creators.get(verifier["action"], [])
         unguarded_creators = [c for c in creators if not c.get("has_capability_check_in_creator")]
+        interpretation = (
+            "静态源码中观察到 check_ajax_referer(..., false) 软校验且未检查返回值，可能完全未阻断非法请求；需复核调用链与实际安全影响。"
+            if verifier.get("soft_nonce_check")
+            else "静态源码中观察到 nonce 校验但同函数未见 capability 检查；需复核调用链权限校验与实际安全影响，不构成漏洞结论。"
+        )
         nonce_guard_leads.append({
             **verifier,
             "creator_refs": [c["ref"] for c in creators[:10]],
             "unguarded_creator_refs": [c["ref"] for c in unguarded_creators[:10]],
-            "interpretation": "静态源码中观察到 nonce 校验但同函数未见 capability 检查；需复核调用链权限校验与实际安全影响，不构成漏洞结论。",
+            "interpretation": interpretation,
         })
-    nonce_guard_leads.sort(key=lambda row: (0 if row["unguarded_creator_refs"] else 1, row["action"], row["verifier_ref"]))
+    nonce_guard_leads.sort(
+        key=lambda row: (
+            0 if row.get("soft_nonce_check") else 1,
+            0 if row["unguarded_creator_refs"] else 1,
+            row["action"],
+            row["verifier_ref"],
+        )
+    )
     return observations, stateful[:500], lexical_sinks[:2_000], nonce_guard_leads[:300], limitations
 
 
@@ -555,6 +643,11 @@ def _entrypoint_sink_ranks(ctx: Any) -> dict[str, int]:
         data = json.loads(path_text)
     except (TypeError, ValueError):
         return {}
+    soft_nonce_files = {
+        str(item.get("verifier_ref") or "").rsplit(":", 1)[0]
+        for item in (data.get("nonce_guard_leads") or [])
+        if isinstance(item, dict) and item.get("verifier_ref") and item.get("soft_nonce_check")
+    }
     nonce_files = {
         str(item.get("verifier_ref") or "").rsplit(":", 1)[0]
         for item in (data.get("nonce_guard_leads") or [])
@@ -576,8 +669,14 @@ def _entrypoint_sink_ranks(ctx: Any) -> dict[str, int]:
             if sink_class in _MEDIUM_RISK_SINK_CLASSES:
                 rank = min(rank, 1)
             for node in path.get("nodes", []):
-                if str(node.get("file_path") or "") in nonce_files:
+                node_file = str(node.get("file_path") or "")
+                if node_file in soft_nonce_files:
+                    rank = 0
+                    break
+                if node_file in nonce_files:
                     rank = min(rank, 1)
+            if rank == 0:
+                break
         ranks[ep_id] = rank
     return ranks
 
@@ -911,4 +1010,228 @@ def record_wordpress_audit_coverage(batch: WordPressAuditCoverageBatch) -> str:
 def _sink_summary(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Pure helper retained for focused unit tests and source review."""
     return [row for row in edges if str(row.get("callee_name") or "").lower() in _SINKS]
+
+
+def _fast_bundle_artifact_path(resource: str) -> str:
+    return _path_for_resource(resource, _FAST_BUNDLES_JSON)
+
+
+def _reviewed_entrypoint_ids(ctx: Any) -> set[str]:
+    """Return entrypoint IDs that already have at least one recorded coverage review."""
+    cov_text = _artifact_read(
+        ctx, _path_for_resource(_resource(ctx), _COVERAGE_JSON), "wordpress_audit_coverage"
+    )
+    if not cov_text:
+        return set()
+    try:
+        worklist = json.loads(cov_text)
+    except (TypeError, ValueError):
+        return set()
+    reviewed: set[str] = set()
+    for unit in worklist.get("units", []):
+        if str(unit.get("status") or "") in {"reviewed_candidate", "reviewed_no_candidate"}:
+            ep_id = str(unit.get("entrypoint_id") or "")
+            if ep_id:
+                reviewed.add(ep_id)
+    return reviewed
+
+
+def get_wordpress_fast_cluster_progress(ctx: Any | None = None) -> dict[str, Any]:
+    """Return deterministic progress for the fast entrypoint-cluster audit queue."""
+    ctx = ctx or current_run_context.get()
+    if ctx is None or not getattr(ctx, "run_id", "") or not getattr(ctx, "db_path", ""):
+        return {
+            "status": "unknown",
+            "total_clusters": 0,
+            "priority_clusters": 0,
+            "dispatched_count": 0,
+            "pending_priority_count": None,
+            "reviewed_entrypoint_count": 0,
+        }
+    resource = _resource(ctx)
+    raw = _artifact_read(ctx, _fast_bundle_artifact_path(resource), "wordpress_fast_bundles")
+    if not raw:
+        return {
+            "status": "unknown",
+            "total_clusters": 0,
+            "priority_clusters": 0,
+            "dispatched_count": 0,
+            "pending_priority_count": None,
+            "reviewed_entrypoint_count": 0,
+        }
+    try:
+        payload = json.loads(raw)
+        clusters = [c for c in (payload.get("clusters") or []) if isinstance(c, dict)]
+        dispatched = {int(i) for i in (payload.get("dispatched_clusters") or [])}
+        reviewed_eps = _reviewed_entrypoint_ids(ctx)
+        priority = [c for c in clusters if c.get("is_priority", True)]
+        pending = []
+        for cl in priority:
+            idx = int(cl.get("cluster_index", -1))
+            if idx in dispatched:
+                continue
+            ep_ids = [str(x) for x in (cl.get("entrypoint_ids") or []) if x]
+            if ep_ids and all(eid in reviewed_eps for eid in ep_ids):
+                continue
+            pending.append(idx)
+        return {
+            "status": "complete" if not pending else "partial",
+            "total_clusters": len(clusters),
+            "priority_clusters": len(priority),
+            "dispatched_count": len(dispatched),
+            "pending_priority_count": len(pending),
+            "next_cluster_index": pending[0] if pending else None,
+            "reviewed_entrypoint_count": len(reviewed_eps),
+        }
+    except (TypeError, ValueError, KeyError):
+        return {
+            "status": "unknown",
+            "total_clusters": 0,
+            "priority_clusters": 0,
+            "dispatched_count": 0,
+            "pending_priority_count": None,
+            "reviewed_entrypoint_count": 0,
+        }
+
+
+def get_wordpress_fast_audit_bundle(
+    cluster_index: int | None = None,
+    summary_only: bool = False,
+) -> str:
+    """Return a pre-extracted, risk-tiered WordPress entrypoint audit bundle with bounded PHP source.
+
+    When `cluster_index` is omitted, automatically dispatches the next pending
+    priority cluster (P0 -> P1 -> P2 -> orphan high-risk sinks) and records
+    dispatch progress so the fast workflow advances cleanly with fresh context.
+    """
+    ctx = current_run_context.get()
+    if ctx is None or not getattr(ctx, "run_id", "") or not getattr(ctx, "db_path", ""):
+        return "ERROR: No active Mantis run context."
+    resource = _resource(ctx)
+    bundle_path = _fast_bundle_artifact_path(resource)
+    raw = _artifact_read(ctx, bundle_path, "wordpress_fast_bundles")
+    if not raw:
+        return "NO_DATA: Fast WordPress audit bundles were not built. Fall back to get_wordpress_entrypoints and read_file."
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return "ERROR: Saved fast WordPress audit bundles artifact is invalid JSON."
+
+    clusters = [c for c in (payload.get("clusters") or []) if isinstance(c, dict)]
+    dispatched = [int(i) for i in (payload.get("dispatched_clusters") or [])]
+    dispatched_set = set(dispatched)
+    reviewed_eps = _reviewed_entrypoint_ids(ctx)
+
+    if summary_only:
+        overview = {
+            "plugin_name": payload.get("plugin_name", ""),
+            "plugin_version": payload.get("plugin_version", ""),
+            "stats": payload.get("stats", {}),
+            "dispatched_clusters": sorted(dispatched_set),
+            "clusters": [
+                {
+                    "cluster_index": c.get("cluster_index"),
+                    "cluster_kind": c.get("cluster_kind"),
+                    "priority_tier": c.get("priority_tier"),
+                    "is_priority": c.get("is_priority", True),
+                    "entrypoint_count": c.get("entrypoint_count", 0),
+                    "status": (
+                        "dispatched" if int(c.get("cluster_index", -1)) in dispatched_set
+                        else "pending"
+                    ),
+                    "triggers": [
+                        str(it.get("trigger") or it.get("ref") or "")[:90]
+                        for it in (c.get("items") or [])[:6]
+                    ],
+                }
+                for c in clusters
+            ],
+        }
+        return wrap_untrusted_content(
+            json.dumps(overview, ensure_ascii=False, indent=2)[:40_000],
+            filename="wordpress_fast_audit_bundle_summary",
+        )
+
+    selected: dict[str, Any] | None = None
+    if cluster_index is not None:
+        try:
+            want = int(cluster_index)
+        except (TypeError, ValueError):
+            return "ERROR: cluster_index must be a non-negative integer."
+        for cl in clusters:
+            if int(cl.get("cluster_index", -1)) == want:
+                selected = cl
+                break
+        if selected is None:
+            return f"ERROR: Cluster index {want} not found (valid range: 0..{max(0, len(clusters) - 1)})."
+    else:
+        locked_idx = getattr(ctx, "wp_fast_visit_cluster_index", None)
+        if locked_idx is not None and getattr(ctx, "active_node", "") in (
+            "wp_deep_auditor", "wordpress_deep_auditor",
+        ):
+            return (
+                f"CLUSTER_ALREADY_DISPATCHED_THIS_VISIT: Cluster #{locked_idx} was already "
+                "dispatched in this visit. Do NOT load a second cluster here—call "
+                "report_findings (if you found concrete vulnerabilities) and "
+                f"record_wordpress_audit_coverage for Cluster #{locked_idx}, then finish "
+                "with your concise summary so wp_cluster_gate starts the next cluster in a fresh context."
+            )
+        for cl in clusters:
+            if not cl.get("is_priority", True):
+                continue
+            idx = int(cl.get("cluster_index", -1))
+            if idx in dispatched_set:
+                continue
+            ep_ids = [str(x) for x in (cl.get("entrypoint_ids") or []) if x]
+            if ep_ids and all(eid in reviewed_eps for eid in ep_ids):
+                continue
+            selected = cl
+            break
+        if selected is None:
+            return (
+                "ALL_PRIORITY_CLUSTERS_COMPLETE: All priority entrypoint/sink clusters "
+                f"({len(dispatched_set)}/{sum(1 for c in clusters if c.get('is_priority', True))}) "
+                "have been dispatched. Conclude this stage now so reported findings proceed to review."
+            )
+
+    sel_idx = int(selected.get("cluster_index", 0))
+    if cluster_index is None and hasattr(ctx, "wp_fast_visit_cluster_index"):
+        ctx.wp_fast_visit_cluster_index = sel_idx
+    if sel_idx not in dispatched_set:
+        dispatched.append(sel_idx)
+        payload["dispatched_clusters"] = sorted(set(dispatched))
+        _artifact_write(
+            ctx,
+            bundle_path,
+            "wordpress_fast_bundles",
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )
+
+    remaining = sum(
+        1
+        for c in clusters
+        if c.get("is_priority", True)
+        and int(c.get("cluster_index", -1)) not in set(payload["dispatched_clusters"])
+    )
+    response_obj = {
+        "plugin_name": payload.get("plugin_name", ""),
+        "plugin_version": payload.get("plugin_version", ""),
+        "cluster_index": sel_idx,
+        "total_priority_clusters": sum(1 for c in clusters if c.get("is_priority", True)),
+        "remaining_priority_clusters_after_this": remaining,
+        "cluster_kind": selected.get("cluster_kind", "entrypoints"),
+        "priority_tier": selected.get("priority_tier", ""),
+        "entrypoint_count": selected.get("entrypoint_count", 0),
+        "items": selected.get("items", []),
+        "shared_callee_excerpts": selected.get("shared_callee_excerpts", {}),
+        "audit_note": (
+            "Bundle excerpts are bounded previews; follow any `[BUNDLE EXCERPT TRUNCATED ...]` "
+            "marker or cross-file helper with read_file/get_function_boundary/find_callers before "
+            "deciding safety or reporting a vulnerability."
+        ),
+    }
+    return wrap_untrusted_content(
+        json.dumps(response_obj, ensure_ascii=False, indent=2)[:42_000],
+        filename=f"wordpress_fast_bundle_cluster_{sel_idx}",
+    )
 

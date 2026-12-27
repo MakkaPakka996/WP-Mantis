@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import subprocess
 import tempfile
 from datetime import datetime, timezone
@@ -247,6 +248,121 @@ def _candidate_priority(row: dict[str, Any]) -> tuple[int, int, int, int, int]:
     return bucket, class_rank, role_rank, severity, fid
 
 
+_CWE_FAMILY_MAP: dict[str, str] = {
+    "CWE-287": "auth_identity",
+    "CWE-288": "auth_identity",
+    "CWE-289": "auth_identity",
+    "CWE-290": "auth_identity",
+    "CWE-306": "auth_identity",
+    "CWE-345": "auth_identity",
+    "CWE-862": "authz_csrf",
+    "CWE-863": "authz_csrf",
+    "CWE-639": "authz_csrf",
+    "CWE-284": "authz_csrf",
+    "CWE-285": "authz_csrf",
+    "CWE-352": "authz_csrf",
+    "CWE-79": "xss",
+    "CWE-80": "xss",
+    "CWE-83": "xss",
+    "CWE-89": "sqli",
+    "CWE-943": "sqli",
+    "CWE-434": "file_ops",
+    "CWE-22": "file_ops",
+    "CWE-73": "file_ops",
+    "CWE-98": "file_ops",
+    "CWE-200": "info_disclosure",
+    "CWE-203": "info_disclosure",
+    "CWE-204": "info_disclosure",
+}
+
+_WP_CLASS_METHOD_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*)\b")
+_WP_AJAX_ACTION_RE = re.compile(r"\bwp_ajax_(?:nopriv_)?([A-Za-z0-9_-]{4,})\b", re.IGNORECASE)
+_WP_CAMEL_OR_SNAKE_IDENT_RE = re.compile(
+    r"\b(?:[a-z][a-z0-9]*[A-Z][A-Za-z0-9_]{2,}|[a-z][a-z0-9]{2,}_[a-z0-9_]{3,})\b"
+)
+_GENERIC_WP_IDENTIFIERS = frozenset({
+    "wordpress", "wp_ajax", "wp_ajax_nopriv", "wp_options", "wp_postmeta", "wp_usermeta",
+    "wp_posts", "wp_comments", "wp_users", "wp_die", "wp_mail", "wp_kses", "wp_kses_post",
+    "wp_verify_nonce", "check_ajax_referer", "check_admin_referer", "current_user_can",
+    "update_option", "add_option", "delete_option", "update_post_meta", "get_post_meta",
+    "update_user_meta", "get_user_meta", "wp_delete_comment", "wp_delete_attachment",
+    "wp_set_auth_cookie", "wp_localize_script", "move_uploaded_file", "wp_handle_upload",
+    "do_shortcode", "maybe_unserialize", "esc_html", "esc_attr", "esc_url", "esc_url_raw",
+    "sanitize_text_field", "admin_init", "manage_options", "edit_posts", "comment_post",
+    "comment_author", "comment_author_email", "comment_author_url", "comment_type",
+    "activation_key", "user_email", "user_login", "post_title", "post_meta", "user_meta",
+    "remote_addr", "default_email", "client_id", "id_token", "error_description",
+    "__construct", "init", "hooks", "start_el", "end_el", "render", "register", "setup",
+    "config", "load", "run", "execute", "handle", "dispatch", "process", "callback",
+})
+_PHP_EXTS = (".php", ".phtml", ".inc")
+_FRONTEND_CALLER_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".html", ".htm")
+
+
+def _cwe_family(cwe: str) -> str:
+    norm = str(cwe or "").strip().upper()
+    return _CWE_FAMILY_MAP.get(norm, norm)
+
+
+def _is_generic_symbol(sym: str) -> bool:
+    norm = str(sym or "").strip().lower().lstrip("\\")
+    if len(norm) < 4 or norm in _GENERIC_WP_IDENTIFIERS:
+        return True
+    tail = norm.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+    return tail in _GENERIC_WP_IDENTIFIERS or tail.startswith("__")
+
+
+def _extract_wp_root_cause_symbols(row: dict[str, Any]) -> set[str]:
+    """Conservatively extract backend handler/action/method identifiers for cross-campaign dedup."""
+    symbols: set[str] = set()
+    for field in ("qualified_symbol", "target_symbol"):
+        raw = str(row.get(field) or "").strip()
+        if raw and not _is_generic_symbol(raw):
+            norm = raw.lower().lstrip("\\")
+            symbols.add(norm)
+            tail = norm.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+            if len(tail) >= 5 and not _is_generic_symbol(tail):
+                symbols.add(tail)
+    title = str(row.get("title") or "")
+    for m in _WP_CLASS_METHOD_RE.finditer(title):
+        cm = m.group(1).lower()
+        if not _is_generic_symbol(cm):
+            symbols.add(cm)
+            method = cm.rsplit("::", 1)[-1]
+            if len(method) >= 5 and not _is_generic_symbol(method):
+                symbols.add(method)
+    for m in _WP_AJAX_ACTION_RE.finditer(title):
+        act = m.group(1).lower()
+        if not _is_generic_symbol(act):
+            symbols.add(act)
+    for m in _WP_CAMEL_OR_SNAKE_IDENT_RE.finditer(title):
+        ident = m.group(0).lower()
+        if not _is_generic_symbol(ident) and not ident.startswith(("cwe_", "http_", "wp_ajax")):
+            symbols.add(ident)
+    return symbols
+
+
+def _lines_strongly_overlap(a: set[int], b: set[int]) -> bool:
+    """True when two finding line sets share substantial overlap (not one shared constructor line)."""
+    if not a or not b:
+        return False
+    shared = a & b
+    if not shared:
+        return False
+    smaller = min(len(a), len(b))
+    if smaller == 1:
+        return len(shared) == 1
+    return len(shared) >= 2 and (len(shared) / smaller) >= 0.3
+
+
+def _is_php_path(path: str) -> bool:
+    return str(path or "").strip().lower().endswith(_PHP_EXTS)
+
+
+def _is_frontend_caller_path(path: str) -> bool:
+    return str(path or "").strip().lower().endswith(_FRONTEND_CALLER_EXTS)
+
+
 def build_candidate_manifest(db_path: str, run_id: str, target_root: str, execution_status: str) -> dict[str, Any]:
     from core.database import read_findings
 
@@ -259,21 +375,26 @@ def build_candidate_manifest(db_path: str, run_id: str, target_root: str, execut
     ]
     eligible.sort(key=_candidate_priority)
     deduped_rows: list[dict[str, Any]] = []
+    deduped_meta: list[dict[str, Any]] = []
     seen_exact: dict[tuple[Any, ...], int] = {}
     dedup_groups: dict[int, list[int]] = {}
     dedup_count = 0
+
     for row in eligible:
         canonical_fp = str(row.get("filepath") or "").strip().lower()
         cwe_norm = str(row.get("cwe") or "").strip().upper()
-        lines_tuple = tuple(
-            sorted(
-                int(x)
-                for x in (row.get("line_numbers") or [])
-                if isinstance(x, int) and not isinstance(x, bool)
-            )
+        cwe_fam = _cwe_family(cwe_norm)
+        lines_list = sorted(
+            int(x)
+            for x in (row.get("line_numbers") or [])
+            if isinstance(x, int) and not isinstance(x, bool)
         )
+        lines_tuple = tuple(lines_list)
+        lines_set = set(lines_list)
         sig_norm = str(row.get("signature") or "").strip().lower()
         title_norm = str(row.get("title") or "").strip().lower()
+        symbols = _extract_wp_root_cause_symbols(row)
+
         dedup_key: tuple[Any, ...] | None = None
         if canonical_fp:
             if sig_norm and lines_tuple:
@@ -282,15 +403,78 @@ def build_candidate_manifest(db_path: str, run_id: str, target_root: str, execut
                 dedup_key = ("sig", canonical_fp, cwe_norm, sig_norm)
             elif title_norm and lines_tuple:
                 dedup_key = ("title_lines", canonical_fp, cwe_norm, lines_tuple, title_norm)
+
+        rep_idx: int | None = None
         if dedup_key is not None and dedup_key in seen_exact:
             rep_idx = seen_exact[dedup_key]
-            dedup_groups.setdefault(rep_idx, []).append(int(row["id"]))
+        else:
+            # Conservative cross-campaign deduplication (requires matching non-empty CWE family
+            # AND at least one shared non-generic backend handler/action symbol):
+            # 1) Same file + same CWE family + shared symbol + strong line overlap
+            # 2) Frontend .js/.html caller finding + backend .php handler finding sharing
+            #    the same CWE family and an explicit WordPress action/handler symbol.
+            for idx, existing in enumerate(deduped_meta):
+                if not cwe_fam or not existing["cwe_fam"] or cwe_fam != existing["cwe_fam"]:
+                    continue
+                shared_syms = symbols & existing["symbols"]
+                if not shared_syms:
+                    continue
+                same_file = bool(canonical_fp and canonical_fp == existing["fp"])
+                if same_file:
+                    if _lines_strongly_overlap(lines_set, existing["lines"]):
+                        rep_idx = idx
+                        break
+                elif (
+                    (_is_frontend_caller_path(canonical_fp) and _is_php_path(existing["fp"]))
+                    or (_is_php_path(canonical_fp) and _is_frontend_caller_path(existing["fp"]))
+                ):
+                    rep_idx = idx
+                    break
+
+        if rep_idx is not None:
+            existing_row = deduped_rows[rep_idx]
+            existing_fp = deduped_meta[rep_idx]["fp"]
+            # Prefer a backend PHP finding over a frontend .js/.html caller finding as canonical
+            # while preserving the stronger severity/priority observed across merged copies.
+            if _is_php_path(canonical_fp) and _is_frontend_caller_path(existing_fp):
+                old_id = int(existing_row["id"])
+                merged_row = dict(row)
+                sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+                if sev_rank.get(str(existing_row.get("severity") or "").lower(), 4) < sev_rank.get(
+                    str(merged_row.get("severity") or "").lower(), 4
+                ):
+                    merged_row["severity"] = existing_row.get("severity")
+                deduped_rows[rep_idx] = merged_row
+                deduped_meta[rep_idx]["fp"] = canonical_fp
+                deduped_meta[rep_idx]["lines"] = set(lines_set)
+                deduped_meta[rep_idx]["symbols"] = set(symbols)
+                dedup_groups.setdefault(rep_idx, []).append(old_id)
+            else:
+                dedup_groups.setdefault(rep_idx, []).append(int(row["id"]))
             dedup_count += 1
             continue
+
         idx = len(deduped_rows)
         if dedup_key is not None:
             seen_exact[dedup_key] = idx
         deduped_rows.append(row)
+        deduped_meta.append({
+            "fp": canonical_fp,
+            "cwe_fam": cwe_fam,
+            "lines": set(lines_set),
+            "symbols": set(symbols),
+        })
+
+    # Re-sort after PHP canonical promotion so priority ordering remains deterministic.
+    order = sorted(range(len(deduped_rows)), key=lambda i: _candidate_priority(deduped_rows[i]))
+    ordered_rows = [deduped_rows[i] for i in order]
+    ordered_groups = {
+        new_pos: dedup_groups[old_idx]
+        for new_pos, old_idx in enumerate(order)
+        if old_idx in dedup_groups
+    }
+    deduped_rows = ordered_rows
+    dedup_groups = ordered_groups
 
     candidates = []
     for rank, row in enumerate(deduped_rows, 1):

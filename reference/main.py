@@ -2477,10 +2477,12 @@ def resolve_scan_targets(
             except Exception:
                 d_profile = resolve_depth_profile()
 
+            wp_php_focus = bool(config.get("wordpress_audit_profile"))
             active_files = count_active_security_files(
                 target_path,
                 discovered_files,
                 include_tier2=d_profile.include_tier2_tests,
+                wordpress_php_focus=wp_php_focus,
             )
             if active_files <= d_profile.whole_file_limit:
                 return whole
@@ -2528,6 +2530,7 @@ def resolve_scan_targets(
                             target_path,
                             _depth_uncov,
                             include_tier2=d_profile.include_tier2_tests,
+                            wordpress_php_focus=wp_php_focus,
                         )
                         if 0 < _uncov_active < active_files:
                             batch_pool = list(_depth_uncov)
@@ -2555,10 +2558,17 @@ def resolve_scan_targets(
                 d_profile,
                 astm=astm,
                 total_active_files=active_files if rotating else None,
+                wordpress_php_focus=wp_php_focus,
             )
             if not batches and rotating:
                 rotating = False
-                batches = plan_depth_batches(target_path, discovered_files, d_profile, astm=astm)
+                batches = plan_depth_batches(
+                    target_path,
+                    discovered_files,
+                    d_profile,
+                    astm=astm,
+                    wordpress_php_focus=wp_php_focus,
+                )
             if not batches:
                 return whole
             covered = sum(len(b["targets"]) for b in batches)

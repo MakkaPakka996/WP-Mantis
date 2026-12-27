@@ -2596,6 +2596,383 @@ class TestWPMantisFixes(unittest.TestCase):
             self.assertEqual(mod._install_tier_multiplier(3_000), 0.5)
             self.assertEqual(mod._install_tier_multiplier(50), 0.0)
 
+    def test_wp_audit_tools_expanded_sinks_meta_state_and_soft_nonce(self) -> None:
+        import asyncio
+        from tools.wordpress_audit_tools import (
+            _HIGH_RISK_SINK_CLASSES,
+            _SINKS,
+            _entrypoint_sink_ranks,
+            _path_for_resource,
+            _PATH_JSON,
+            _read_source_observations,
+        )
+
+        # Verify expanded high-AXP sink registry
+        for expected_fn, expected_cls in (
+            ("maybe_unserialize", "deserialization"),
+            ("wp_delete_file", "file_delete"),
+            ("file_get_contents", "file_read"),
+            ("do_shortcode", "shortcode_execution"),
+            ("wp_set_auth_cookie", "identity_or_role_change"),
+            ("shell_exec", "code_execution"),
+        ):
+            self.assertEqual(_SINKS.get(expected_fn), expected_cls)
+        self.assertIn("shortcode_execution", _HIGH_RISK_SINK_CLASSES)
+
+        php_code = (
+            "<?php\n"
+            "function save_meta_and_includes($id, $tpl) {\n"
+            "    update_post_meta($id, '_custom_tpl', $tpl);\n"
+            "    add_user_meta($id, '_profile_note', $_POST['note']);\n"
+            "    include_once $tpl;\n"
+            "    require $tpl;\n"
+            "    require_once $tpl;\n"
+            "}\n"
+            "function render_meta($id) {\n"
+            "    $a = get_post_meta($id, '_custom_tpl', true);\n"
+            "    $b = get_user_meta($id, '_profile_note', true);\n"
+            "    echo $a . $b;\n"
+            "}\n"
+            "function ajax_soft_nonce() {\n"
+            "    check_ajax_referer('soft_act', 'security', false);\n"
+            "    if (!current_user_can('manage_options')) { return; }\n"
+            "    update_option('k', 'v');\n"
+            "}\n"
+            "function ajax_checked_soft_nonce() {\n"
+            "    if (!check_ajax_referer('checked_act', 'security', false)) { wp_die(); }\n"
+            "    if (!current_user_can('manage_options')) { return; }\n"
+            "}\n"
+            "function ajax_admin_ref_nocap() {\n"
+            "    check_admin_referer('admin_ref_act');\n"
+            "    update_option('k2', 'v2');\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = Path(os.path.realpath(tmp)) / "audit-upgrade-plugin"
+            plugin_dir.mkdir()
+            (plugin_dir / "main.php").write_text(php_code, encoding="utf-8")
+            symbols = [
+                {"symbol_id": "s1", "name": "save_meta_and_includes", "qualified_name": "save_meta_and_includes", "kind": "function", "file_path": "main.php", "start_line": 2, "end_line": 8},
+                {"symbol_id": "s2", "name": "render_meta", "qualified_name": "render_meta", "kind": "function", "file_path": "main.php", "start_line": 9, "end_line": 13},
+                {"symbol_id": "s3", "name": "ajax_soft_nonce", "qualified_name": "ajax_soft_nonce", "kind": "function", "file_path": "main.php", "start_line": 14, "end_line": 18},
+                {"symbol_id": "s4", "name": "ajax_checked_soft_nonce", "qualified_name": "ajax_checked_soft_nonce", "kind": "function", "file_path": "main.php", "start_line": 19, "end_line": 22},
+                {"symbol_id": "s5", "name": "ajax_admin_ref_nocap", "qualified_name": "ajax_admin_ref_nocap", "kind": "function", "file_path": "main.php", "start_line": 23, "end_line": 26},
+            ]
+            ctx = SimpleNamespace(jail_dir=str(plugin_dir), target_file=str(plugin_dir), sandbox=None)
+            _obs, stateful, lexical, nonce_leads, _limits = asyncio.run(_read_source_observations(symbols, ctx))
+
+            # Cross-request post_meta and user_meta 2nd-arg tracking
+            meta_pairs = {(row["storage_kind"], row["key"]) for row in stateful}
+            self.assertIn(("update_post_meta", "_custom_tpl"), meta_pairs)
+            self.assertIn(("update_user_meta", "_profile_note"), meta_pairs)
+
+            # Tree-sitter include_once / require / require_once detection
+            include_callees = {row["callee_name"] for row in lexical if row["sink_class"] == "php_file_include_candidate"}
+            self.assertEqual(include_callees, {"include_once", "require", "require_once"})
+
+            # Soft nonce check sorted first; checked soft nonce excluded; check_admin_referer captured
+            self.assertEqual(len(nonce_leads), 2)
+            self.assertEqual(nonce_leads[0]["action"], "soft_act")
+            self.assertTrue(nonce_leads[0]["soft_nonce_check"])
+            self.assertTrue(nonce_leads[0]["has_capability_check"])
+            self.assertEqual(nonce_leads[1]["action"], "admin_ref_act")
+            self.assertFalse(nonce_leads[1]["soft_nonce_check"])
+
+            # Soft nonce boosts entrypoint sink rank to 0
+            db_path = Path(tmp) / "rank.db"
+            init_db(str(db_path))
+            from core.database import record_artifact
+
+            rank_ctx = SimpleNamespace(
+                run_id="run-rank",
+                db_path=str(db_path),
+                artifact_resource="audit-upgrade-plugin",
+                target_file="audit-upgrade-plugin",
+            )
+            graph_payload = {
+                "nonce_guard_leads": nonce_leads,
+                "entrypoints": [
+                    {
+                        "entrypoint_id": "ep-soft",
+                        "paths": [{"sink": {"class": "output_xss_candidate"}, "nodes": [{"file_path": "main.php"}]}],
+                    },
+                ],
+            }
+            record_artifact(
+                str(db_path),
+                "run-rank",
+                "wordpress_path_candidates",
+                _path_for_resource("audit-upgrade-plugin", _PATH_JSON),
+                json.dumps(graph_payload),
+                metadata={"resource": "audit-upgrade-plugin"},
+            )
+            ranks = _entrypoint_sink_ranks(rank_ctx)
+            self.assertEqual(ranks.get("ep-soft"), 0)
+
+    def test_patchstack_screener_dead_abstract_static_sql_and_high_signal_checks(self) -> None:
+        import importlib.util
+
+        screener_path = REF_DIR / "scripts" / "wp_patchstack_screener.py"
+        spec = importlib.util.spec_from_file_location("_test_wp_patchstack_screener_v3", str(screener_path))
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plug = Path(os.path.realpath(tmp)) / "signal-precision-plugin"
+            plug.mkdir()
+            (plug / "signal-precision-plugin.php").write_text(
+                "<?php\n"
+                "/*\n"
+                " * Plugin Name: Signal Precision Plugin\n"
+                " * Version: 3.1.0\n"
+                " */\n",
+                encoding="utf-8",
+            )
+            # Dead abstract REST base class (no subclass in plugin) -> filtered out of live surface
+            (plug / "abstract-unused-api.php").write_text(
+                "<?php\n"
+                "abstract class UnusedBaseApi {\n"
+                "    public function register() {\n"
+                "        register_rest_route('demo/v1', '/unused', ['permission_callback' => '__return_true']);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Live abstract base class WITH concrete subclass -> counted normally
+            (plug / "abstract-used-api.php").write_text(
+                "<?php\n"
+                "abstract class UsedBaseApi {\n"
+                "    public function register() {\n"
+                "        register_rest_route('demo/v1', '/live', ['permission_callback' => '__return_true']);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (plug / "concrete-api.php").write_text(
+                "<?php\n"
+                "class ConcreteUsedApi extends UsedBaseApi {}\n",
+                encoding="utf-8",
+            )
+            # SQL noise filtering: static/prefix/intval queries skipped; dynamic variable query kept
+            (plug / "sql.php").write_text(
+                "<?php\n"
+                "function queries($days, $id, $name) {\n"
+                "    global $wpdb;\n"
+                "    $wpdb->get_results(\"SELECT * FROM {$wpdb->prefix}items ORDER BY id ASC\");\n"
+                "    $wpdb->query('DELETE FROM ' . $wpdb->prefix . 'logs WHERE d < ' . intval($days));\n"
+                "    $wpdb->get_row($wpdb->prepare(\"SELECT * FROM {$wpdb->posts} WHERE ID = %d\", $id));\n"
+                "    $wpdb->get_results(\"SELECT * FROM {$wpdb->prefix}items WHERE name = '\" . $name . \"'\");\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # High-signal checks: ajax_auth_missing_cap, soft_nonce_checks, jsonp, do_shortcode, constrained upload
+            (plug / "handlers.php").write_text(
+                "<?php\n"
+                "add_action('wp_ajax_sub_open', 'sub_open_cb');\n"
+                "add_action('wp_ajax_admin_only', 'admin_only_cb');\n"
+                "function sub_open_cb() {\n"
+                "    check_ajax_referer('soft_demo', 'security', false);\n"
+                "    echo do_shortcode($_POST['sc']);\n"
+                "}\n"
+                "function admin_only_cb() {\n"
+                "    if (!check_ajax_referer('ok_demo', 'security', false)) { wp_die(); }\n"
+                "    if (!current_user_can('manage_options')) { wp_die(); }\n"
+                "    add_filter('upload_mimes', 'my_mimes');\n"
+                "    wp_handle_upload($_FILES['f'], ['test_form' => false]);\n"
+                "}\n"
+                "function jsonp_endpoint() {\n"
+                "    header('Content-Type: application/javascript; charset=utf-8');\n"
+                "    echo esc_attr($_GET['callback']) . '({})';\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            res = mod.screen_plugin_directory(plug, cases=[], query_wporg=False)
+            s = res["surface"]
+            self.assertEqual(s["dead_abstract_entries"], 2)  # rest_routes + rest_public_perm in UnusedBaseApi
+            self.assertEqual(s["rest_routes"], 1)            # only UsedBaseApi
+            self.assertEqual(s["rest_public_perm"], 1)       # only UsedBaseApi
+            self.assertEqual(s["raw_wpdb_sinks"], 1)         # only dynamic $name query
+            self.assertEqual(s["static_wpdb_skipped"], 2)    # prefix-only + intval-only skipped
+            self.assertEqual(s["ajax_auth"], 2)
+            self.assertEqual(s["ajax_auth_missing_cap"], 1)  # sub_open_cb only
+            self.assertEqual(s["soft_nonce_checks"], 1)      # bare check_ajax_referer(..., false) only
+            self.assertEqual(s["jsonp_callback_sinks"], 1)
+            self.assertEqual(s["do_shortcode_sinks"], 1)
+            self.assertEqual(s["file_write_delete_sinks"], 1)
+            self.assertGreaterEqual(s["constrained_file_guards"], 1)
+            notes_joined = "\n".join(res["notes"])
+            self.assertIn("软 Nonce 校验线索", notes_joined)
+            self.assertIn("Subscriber AJAX 权限面", notes_joined)
+            self.assertIn("JSONP", notes_joined)
+            self.assertIn("Shortcode 执行线索", notes_joined)
+            self.assertIn("抽象基类降噪", notes_joined)
+            self.assertIn("文件约束提示", notes_joined)
+
+    def test_wordpress_php_focus_batching_excludes_js_html_and_l10n_files(self) -> None:
+        from core.depth import count_active_security_files, plan_depth_batches, resolve_depth_profile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp)) / "wp-plugin"
+            (root / "includes").mkdir(parents=True)
+            (root / "assets" / "js").mkdir(parents=True)
+            (root / "themes" / "layouts").mkdir(parents=True)
+            (root / "languages").mkdir(parents=True)
+
+            files: list[str] = []
+            for idx in range(18):
+                p = root / "includes" / f"handler_{idx}.php"
+                p.write_text(f"<?php add_action('wp_ajax_nopriv_h{idx}', 'cb{idx}');\n", encoding="utf-8")
+                files.append(str(p))
+            for idx in range(12):
+                js = root / "assets" / "js" / f"widget_{idx}.js"
+                js.write_text("fetch('/wp-admin/admin-ajax.php');\n", encoding="utf-8")
+                files.append(str(js))
+            for idx in range(6):
+                html = root / "themes" / "layouts" / f"tpl_{idx}.html"
+                html.write_text("<div>{AUTHOR}</div>\n", encoding="utf-8")
+                files.append(str(html))
+            for lang in ("ar", "de", "fr", "zh"):
+                l10n = root / "languages" / f"demo-{lang}.l10n.php"
+                l10n.write_text("<?php return ['messages' => ['hi' => 'hi']];\n", encoding="utf-8")
+                files.append(str(l10n))
+
+            # languages/*.l10n.php excluded even in default mode
+            self.assertEqual(count_active_security_files(root, files, wordpress_php_focus=False), 36)
+            # WordPress PHP focus excludes pure JS/HTML assets from standalone campaigns
+            self.assertEqual(count_active_security_files(root, files, wordpress_php_focus=True), 18)
+
+            prof = resolve_depth_profile(60)
+            batches = plan_depth_batches(root, files, prof, wordpress_php_focus=True)
+            self.assertTrue(batches)
+            emitted = [Path(fp).name for b in batches for fp in b["targets"]]
+            self.assertTrue(all(name.endswith(".php") and not name.endswith(".l10n.php") for name in emitted))
+            self.assertFalse(any(name.endswith((".js", ".html")) for name in emitted))
+
+    def test_wp_verification_cross_campaign_semantic_dedup_and_php_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp)) / "wp-dedup-plugin"
+            (root / "assets" / "js").mkdir(parents=True)
+            (root / "includes").mkdir(parents=True)
+            (root / "assets" / "js" / "user.js").write_text("jQuery.post(url, {action: 'wpdDeleteComment'});\n", encoding="utf-8")
+            (root / "includes" / "ajax.php").write_text("<?php function deleteComment() {}\n", encoding="utf-8")
+            (root / "includes" / "utils.php").write_text("<?php class Utils { static function addUser() {} }\n", encoding="utf-8")
+            (root / "includes" / "walker.php").write_text("<?php class Walker { function start_el() {} }\n", encoding="utf-8")
+
+            db_path = Path(tmp) / "dedup.db"
+            init_db(str(db_path))
+            findings = [
+                # Pair 1: JS caller (CRITICAL) vs PHP backend (HIGH) sharing wpdDeleteComment -> merge & promote PHP with CRITICAL
+                {
+                    "filepath": "assets/js/user.js",
+                    "title": "未认证任意评论永久删除（wpdDeleteComment → wp_delete_comment）",
+                    "severity": "CRITICAL",
+                    "cwe": "CWE-862",
+                    "line_numbers": [1],
+                    "status": "static_confirmed",
+                    "description": "JS caller invoking wpdDeleteComment.",
+                },
+                {
+                    "filepath": "includes/ajax.php",
+                    "title": "未认证任意评论永久删除：wpdDeleteComment → wp_delete_comment($id, true)",
+                    "severity": "HIGH",
+                    "cwe": "CWE-862",
+                    "line_numbers": [1],
+                    "status": "static_confirmed",
+                    "target_symbol": "deleteComment",
+                    "description": "PHP handler deleteComment lacks capability and nonce.",
+                },
+                # Pair 2: Same PHP file + same CWE family (287 vs 289) + overlapping lines + Utils::addUser -> merge
+                {
+                    "filepath": "includes/utils.php",
+                    "title": "社交登录 Utils::addUser 按邮箱自动绑定导致账号接管",
+                    "severity": "HIGH",
+                    "cwe": "CWE-287",
+                    "line_numbers": [44, 45, 46, 52],
+                    "status": "static_confirmed",
+                    "description": "OAuth email merge without verification.",
+                },
+                {
+                    "filepath": "includes/utils.php",
+                    "title": "Utils::addUser() 未校验已绑定社交身份导致账号接管",
+                    "severity": "HIGH",
+                    "cwe": "CWE-289",
+                    "line_numbers": [44, 45, 46, 60],
+                    "status": "static_confirmed",
+                    "description": "Duplicate from another campaign.",
+                },
+                # Pair 3: Distinct XSS bugs inside same large start_el() method with disjoint lines -> MUST NOT merge
+                {
+                    "filepath": "includes/walker.php",
+                    "title": "Walker socIcon class 属性未转义 XSS",
+                    "severity": "MEDIUM",
+                    "cwe": "CWE-79",
+                    "line_numbers": [113, 114, 128],
+                    "status": "static_confirmed",
+                    "qualified_symbol": "Walker.start_el",
+                    "description": "socIcon branch.",
+                },
+                {
+                    "filepath": "includes/walker.php",
+                    "title": "userMentioning display_name 未转义 XSS",
+                    "severity": "MEDIUM",
+                    "cwe": "CWE-79",
+                    "line_numbers": [474, 512, 541],
+                    "status": "static_confirmed",
+                    "qualified_symbol": "Walker.start_el",
+                    "description": "userMentioning branch.",
+                },
+            ]
+            write_findings(
+                str(db_path),
+                str(root),
+                findings,
+                run_id="run-dedup",
+                status="static_confirmed",
+            )
+            manifest = build_candidate_manifest(str(db_path), "run-dedup", str(root), "completed")
+
+            self.assertEqual(manifest["deduplicated_count"], 2)
+            self.assertEqual(len(manifest["candidates"]), 4)
+            by_fp = {}
+            for cand in manifest["candidates"]:
+                by_fp.setdefault(cand["filepath"], []).append(cand)
+
+            # JS caller merged into PHP backend and promoted with CRITICAL severity
+            self.assertNotIn("assets/js/user.js", by_fp)
+            self.assertEqual(len(by_fp["includes/ajax.php"]), 1)
+            self.assertEqual(by_fp["includes/ajax.php"][0]["severity"], "CRITICAL")
+            self.assertEqual(len(by_fp["includes/ajax.php"][0]["deduplicated_source_ids"]), 1)
+
+            # Utils::addUser CWE-287/289 merged into 1
+            self.assertEqual(len(by_fp["includes/utils.php"]), 1)
+            self.assertEqual(len(by_fp["includes/utils.php"][0]["deduplicated_source_ids"]), 1)
+
+            # Distinct start_el XSS bugs kept separate (2 entries)
+            self.assertEqual(len(by_fp["includes/walker.php"]), 2)
+
+    def test_wordpress_workflow_coverage_tools_and_prompt_guards(self) -> None:
+        from core.prompts import WORDPRESS_AUDIT_COMMON, WORDPRESS_STAGE_PROMPTS
+
+        wf = json.loads((REF_DIR / "workflow.wordpress.json").read_text(encoding="utf-8"))
+        nodes = {n["id"]: n for n in wf["nodes"]}
+        for node_id in ("wordpress_blind_discovery", "wordpress_reverse_sink"):
+            self.assertIn("get_wordpress_audit_coverage", nodes[node_id]["tools"])
+            self.assertNotIn("get_wordpress_path_candidates", nodes[node_id]["tools"])
+
+        self.assertIn("backend PHP handler or sink file", WORDPRESS_AUDIT_COMMON)
+        self.assertIn("<= 50 tool calls", WORDPRESS_STAGE_PROMPTS["wordpress_inventory"])
+        self.assertIn("ONLY perspective='forward_path_review'", WORDPRESS_STAGE_PROMPTS["wordpress_explorer"])
+        self.assertIn("ONLY perspective='cross_request_state_review'", WORDPRESS_STAGE_PROMPTS["wordpress_researcher"])
+        self.assertIn("ALWAYS write under workspace/", WORDPRESS_STAGE_PROMPTS["wordpress_planner"])
+        self.assertIn("duplicate_ids=[...]", WORDPRESS_STAGE_PROMPTS["wordpress_deduplicator"])
+
 
 if __name__ == "__main__":
     unittest.main()

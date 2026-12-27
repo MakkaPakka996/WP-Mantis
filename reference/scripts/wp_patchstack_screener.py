@@ -61,9 +61,6 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
     "file_read_include_sinks": re.compile(
         r"\b(?:file_get_contents|readfile|include|include_once|require|require_once)\s*\([^;\n]*\$_(?:GET|POST|REQUEST|COOKIE)"
     ),
-    "raw_wpdb_sinks": re.compile(
-        r"\$wpdb->(?:query|get_results|get_var|get_row|get_col)\s*\((?!\s*\$wpdb->prepare\b)"
-    ),
     "privesc_option_sinks": re.compile(
         r"\b(?:wp_update_user|set_role|update_user_meta|wp_set_auth_cookie|update_option)\s*\("
     ),
@@ -75,7 +72,47 @@ _PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "frontend_nonce_mint": re.compile(r"\bwp_create_nonce\s*\("),
+    "soft_nonce_checks": re.compile(
+        r"(?m)^[ \t]*check_ajax_referer\s*\([^;\n]*,\s*(?:false|0)\s*\)\s*;",
+        re.IGNORECASE,
+    ),
+    "do_shortcode_sinks": re.compile(r"\bdo_shortcode\s*\("),
+    "block_render_callbacks": re.compile(r"\bregister_block_type(?:_from_metadata)?\s*\([^;]{0,400}render_callback", re.DOTALL),
+    "critical_option_writes": re.compile(
+        r"\b(?:update_option|update_site_option)\s*\(\s*(?:\$[A-Za-z_][A-Za-z0-9_]*|['\"](?:users_can_register|default_role|admin_email|siteurl|home|active_plugins)['\"])",
+        re.IGNORECASE,
+    ),
 }
+
+_ENTRY_KEYS_AFFECTED_BY_DEAD_ABSTRACT = (
+    "ajax_nopriv",
+    "ajax_auth",
+    "admin_post_nopriv",
+    "rest_routes",
+    "rest_public_perm",
+)
+_CLASS_DECL_RE = re.compile(
+    r"\b(abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+extends\s+([\\A-Za-z0-9_]+))?",
+    re.IGNORECASE,
+)
+_WPDB_CALL_RE = re.compile(r"\$wpdb->(?:query|get_results|get_var|get_row|get_col)\s*\(")
+_SAFE_WPDB_PROPS_RE = re.compile(
+    r"\$wpdb->(?:prefix|base_prefix|posts|postmeta|options|users|usermeta|terms|term_relationships|term_taxonomy|comments|commentmeta|blogs|sitemeta)\b"
+)
+_SAFE_INT_CAST_RE = re.compile(r"\b(?:intval|absint)\s*\([^()]*\)|\(\s*int\s*\)\s*\$[A-Za-z_][A-Za-z0-9_]*")
+_PHP_VAR_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
+_AJAX_AUTH_REG_RE = re.compile(
+    r"""add_action\s*\(\s*['"]wp_ajax_(?!nopriv_)([^'"]+)['"]\s*,\s*(?:['"]([^'"]+)['"]|(?:array\s*\(|\[)\s*[^,\]]+,\s*['"]([^'"]+)['"]\s*(?:\)|\]))""",
+    re.IGNORECASE,
+)
+_FUNC_DEF_RE = re.compile(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.IGNORECASE)
+_CAP_GUARD_RE = re.compile(
+    r"\b(?:current_user_can|current_user_can_for_blog|user_can|is_super_admin)\s*\(",
+    re.IGNORECASE,
+)
+_JS_CONTENT_TYPE_RE = re.compile(r"content-type\s*:\s*(?:application|text)/javascript", re.IGNORECASE)
+_JSONP_ECHO_RE = re.compile(r"\becho\b[^;\n]*\$_(?:GET|POST|REQUEST)\b", re.IGNORECASE)
+_FILE_CONSTRAINT_RE = re.compile(r"\b(?:upload_mimes|sanitize_file_name|basename)\b", re.IGNORECASE)
 
 _COMPANION_ECOSYSTEM_TAGS = (
     "buddypress",
@@ -216,10 +253,122 @@ def _detect_plugin_header(plugin_dir: Path) -> dict[str, Any]:
     }
 
 
+def _extract_balanced_call_args(content: str, open_paren_pos: int, max_chars: int = 600) -> str:
+    """Return text inside a balanced (...) call starting at open_paren_pos."""
+    end_limit = min(len(content), open_paren_pos + max_chars)
+    depth = 0
+    in_quote = ""
+    escaped = False
+    for idx in range(open_paren_pos, end_limit):
+        ch = content[idx]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = ""
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return content[open_paren_pos + 1 : idx]
+    return content[open_paren_pos + 1 : end_limit]
+
+
+def _count_dynamic_raw_wpdb(content: str) -> tuple[int, int]:
+    """Count non-prepared $wpdb calls that interpolate dynamic variables.
+
+    Returns (dynamic_raw_count, static_or_prefix_only_skipped).
+    """
+    dynamic_count = 0
+    static_skipped = 0
+    for match in _WPDB_CALL_RE.finditer(content):
+        args_text = _extract_balanced_call_args(content, match.end() - 1)
+        if "$wpdb->prepare" in args_text:
+            continue
+        stripped = _SAFE_WPDB_PROPS_RE.sub("", args_text)
+        stripped = _SAFE_INT_CAST_RE.sub("", stripped)
+        if _PHP_VAR_RE.search(stripped):
+            dynamic_count += 1
+        else:
+            static_skipped += 1
+    return dynamic_count, static_skipped
+
+
+def _extract_function_bodies(content: str, max_body_chars: int = 4000) -> dict[str, list[str]]:
+    """Lightweight function/method body extractor for capability-guard screening."""
+    bodies: dict[str, list[str]] = defaultdict(list)
+    n = len(content)
+    for match in _FUNC_DEF_RE.finditer(content):
+        fn_name = match.group(1).lower()
+        brace_pos = content.find("{", match.end())
+        semi_pos = content.find(";", match.end())
+        if brace_pos == -1 or (semi_pos != -1 and semi_pos < brace_pos):
+            continue
+        end_limit = min(n, brace_pos + max_body_chars)
+        depth = 0
+        in_quote = ""
+        escaped = False
+        body_end = end_limit
+        for idx in range(brace_pos, end_limit):
+            ch = content[idx]
+            if in_quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = ""
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    body_end = idx + 1
+                    break
+        bodies[fn_name].append(content[brace_pos:body_end])
+    return bodies
+
+
+def _count_jsonp_callback_sinks(content: str) -> int:
+    """Count request-echo statements governed by a preceding JS Content-Type header."""
+    hits = 0
+    for match in _JS_CONTENT_TYPE_RE.finditer(content):
+        window_end = content.find("}", match.end())
+        if window_end == -1 or window_end - match.end() > 600:
+            window_end = min(len(content), match.end() + 600)
+        window = content[match.end() : window_end]
+        hits += len(_JSONP_ECHO_RE.findall(window))
+    return hits
+
+
 def scan_plugin_surface(plugin_dir: Path) -> dict[str, int]:
     """Count low-privilege WordPress entrypoints and high-AXP sink patterns across PHP files."""
     counts: dict[str, int] = {key: 0 for key in _PATTERNS}
-    counts["php_files"] = 0
+    counts.update({
+        "php_files": 0,
+        "raw_wpdb_sinks": 0,
+        "static_wpdb_skipped": 0,
+        "dead_abstract_entries": 0,
+        "ajax_auth_missing_cap": 0,
+        "jsonp_callback_sinks": 0,
+        "constrained_file_guards": 0,
+    })
+
+    file_contents: list[tuple[str, str]] = []
+    file_abstracts: dict[str, set[str]] = {}
+    file_concretes: dict[str, set[str]] = {}
+    extended_parents: set[str] = set()
+    all_func_bodies: dict[str, list[str]] = defaultdict(list)
+
     for root, dirs, files in os.walk(plugin_dir, followlinks=False):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         for fname in files:
@@ -233,8 +382,61 @@ def scan_plugin_surface(plugin_dir: Path) -> dict[str, int]:
                 content = fpath.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            for key, pattern in _PATTERNS.items():
-                counts[key] += len(pattern.findall(content))
+            rel = str(fpath)
+            file_contents.append((rel, content))
+
+            abstracts: set[str] = set()
+            concretes: set[str] = set()
+            for cm in _CLASS_DECL_RE.finditer(content):
+                is_abstract = bool(cm.group(1))
+                cname = cm.group(2).lower()
+                parent_raw = (cm.group(3) or "").strip()
+                if is_abstract:
+                    abstracts.add(cname)
+                else:
+                    concretes.add(cname)
+                if parent_raw:
+                    extended_parents.add(parent_raw.rsplit("\\", 1)[-1].lower())
+            file_abstracts[rel] = abstracts
+            file_concretes[rel] = concretes
+            for fn_name, bodies in _extract_function_bodies(content).items():
+                all_func_bodies[fn_name].extend(bodies)
+
+    ajax_auth_callbacks: set[str] = set()
+
+    for rel, content in file_contents:
+        abstracts = file_abstracts.get(rel, set())
+        concretes = file_concretes.get(rel, set())
+        dead_abstract_only = bool(abstracts and not concretes and not (abstracts & extended_parents))
+
+        for key, pattern in _PATTERNS.items():
+            hits = len(pattern.findall(content))
+            if dead_abstract_only and key in _ENTRY_KEYS_AFFECTED_BY_DEAD_ABSTRACT:
+                counts["dead_abstract_entries"] += hits
+            else:
+                counts[key] += hits
+
+        dyn_sql, static_sql = _count_dynamic_raw_wpdb(content)
+        counts["raw_wpdb_sinks"] += dyn_sql
+        counts["static_wpdb_skipped"] += static_sql
+
+        counts["jsonp_callback_sinks"] += _count_jsonp_callback_sinks(content)
+        if _FILE_CONSTRAINT_RE.search(content):
+            counts["constrained_file_guards"] += 1
+
+        if not dead_abstract_only:
+            for am in _AJAX_AUTH_REG_RE.finditer(content):
+                cb = (am.group(2) or am.group(3) or "").strip()
+                if "::" in cb:
+                    cb = cb.rsplit("::", 1)[-1]
+                if cb:
+                    ajax_auth_callbacks.add(cb.lower())
+
+    for cb_name in ajax_auth_callbacks:
+        bodies = all_func_bodies.get(cb_name)
+        if bodies and not any(_CAP_GUARD_RE.search(body) for body in bodies):
+            counts["ajax_auth_missing_cap"] += 1
+
     return counts
 
 
@@ -393,6 +595,10 @@ def screen_plugin_directory(
         + surface["rest_routes"] * 2
         + surface["shortcodes"] * 2
         + surface["ajax_auth"] * 1
+        + surface["ajax_auth_missing_cap"] * 3
+        + surface["soft_nonce_checks"] * 5
+        + surface["jsonp_callback_sinks"] * 4
+        + surface["do_shortcode_sinks"] * 2
         + surface["unserialize_sinks"] * 4
         + surface["file_write_delete_sinks"] * 3
         + surface["file_read_include_sinks"] * 5
@@ -433,6 +639,30 @@ def screen_plugin_directory(
     if surface["unescaped_attr_template_tags"] > 0:
         notes.append(
             f"属性转义线索：检测到 {surface['unescaped_attr_template_tags']} 处 HTML 属性内未显式 esc_attr/esc_url 的模板输出，优先核查 wp_kses/wptexturize 上下文错配"
+        )
+    if surface["soft_nonce_checks"] > 0:
+        notes.append(
+            f"软 Nonce 校验线索：检测到 {surface['soft_nonce_checks']} 处 check_ajax_referer(..., false) 未检查返回值（可能形同虚设），优先核查未阻断状态变更"
+        )
+    if surface["ajax_auth_missing_cap"] > 0:
+        notes.append(
+            f"Subscriber AJAX 权限面：检测到 {surface['ajax_auth_missing_cap']} 个 wp_ajax_* 回调体未见 current_user_can()，优先核查前端 Nonce 可达性与低权越权"
+        )
+    if surface["jsonp_callback_sinks"] > 0:
+        notes.append(
+            f"JSONP / JS 上下文输出线索：检测到 {surface['jsonp_callback_sinks']} 处 application/javascript 响应直接输出请求参数，核查是否误用 esc_attr/sanitize_text_field 替代严格标识符白名单"
+        )
+    if surface["do_shortcode_sinks"] > 0:
+        notes.append(
+            f"Shortcode 执行线索：检测到 {surface['do_shortcode_sinks']} 处 do_shortcode() 调用；Patchstack 2026 明确接收 Unauthenticated/Subscriber/Customer 短代码执行（Contributor+ 即使在 mVDP 也不收）"
+        )
+    if surface["dead_abstract_entries"] > 0:
+        notes.append(
+            f"抽象基类降噪：已过滤 {surface['dead_abstract_entries']} 处仅存在于无子类继承的 abstract class 中的 REST/AJAX 注册（常见于免费版遗留的 Pro 基类），避免误拉高攻击面评分"
+        )
+    if surface["file_write_delete_sinks"] > 0 and surface["constrained_file_guards"] > 0:
+        notes.append(
+            "文件约束提示：代码中出现 upload_mimes / sanitize_file_name / basename 限制，按 Patchstack 2026 规则须验证路径与扩展名是否同时完全可控"
         )
 
     if vdp_snapshot == "active_vdp":
@@ -565,12 +795,13 @@ def main(argv: list[str] | None = None) -> int:
             f"vdp={vdp_display})"
         )
         print(
-            f"  entries: nopriv_ajax={s['ajax_nopriv']} auth_ajax={s['ajax_auth']} "
+            f"  entries: nopriv_ajax={s['ajax_nopriv']} auth_ajax={s['ajax_auth']}(nocap={s['ajax_auth_missing_cap']}) "
             f"rest={s['rest_routes']}(public={s['rest_public_perm']}) shortcodes={s['shortcodes']} "
-            f"nonces={s['frontend_nonce_mint']} | "
+            f"nonces={s['frontend_nonce_mint']}(soft={s['soft_nonce_checks']}) dead_abs={s['dead_abstract_entries']} | "
             f"sinks: unserialize={s['unserialize_sinks']} file_w/d={s['file_write_delete_sinks']} "
-            f"file_r/i={s['file_read_include_sinks']} raw_wpdb={s['raw_wpdb_sinks']} "
-            f"echo_in={s['raw_echo_input']} attr_unesc={s['unescaped_attr_template_tags']}"
+            f"file_r/i={s['file_read_include_sinks']} raw_wpdb={s['raw_wpdb_sinks']}(static_skip={s['static_wpdb_skipped']}) "
+            f"echo_in={s['raw_echo_input']} jsonp={s['jsonp_callback_sinks']} do_sc={s['do_shortcode_sinks']} "
+            f"attr_unesc={s['unescaped_attr_template_tags']}"
         )
         for b in item["blockers"]:
             print(f"  [BLOCKER] {b}")
