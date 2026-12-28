@@ -6,6 +6,29 @@
 
 ## [Unreleased]
 
+### DeepSeek V4.1 混合思考支持、按节点推理力度与 Fast Critic 反误报加固（2026-12-28）
+
+- **修复 OpenAI 兼容网关下 DeepSeek V4.1 混合思考被静默关闭的问题（`reference/core/config.py`）**：
+  - 新增 `is_deepseek_v4_1_model()` 识别 `openai/deepseekV4.1-flash` /
+    `openai/deepseek-v4.1-flash` / `dsv41` 等混合思考模型，不再将其误判为非思考 DeepSeek 端点而清空
+    `reasoning_effort`，同时保留原生 `deepseek/*` 非思考端点的向后兼容。
+  - 针对 DeepSeek V4.1 服务端仅接受 `{low, high, xhigh, max}`（发送 `medium` 或 `none` 会报
+    HTTP 400）的接口契约，自动将 `medium` 规范为 `low`、`none`/`off`/`disabled`
+    省略该参数以启用纯非思考快模式，并显式下发 `allowed_openai_params=["reasoning_effort"]` 避免被
+    LiteLLM `drop_params=True` 静默丢弃。
+- **本地覆写支持按节点推理力度
+  `config.node_reasoning_effort`（`reference/core/graph_loader.py`）**：
+  - 与 `config.node_models` 对称，可在 `workflow.*.local.json` 中为单模型按节点分配不同思考档位（例如
+    `wp_deep_auditor` 用 `low` 控时、`reviewer`/`critic` 用 `high`
+    深度反证、`deduplicator`/`calibrator`/`reporter` 用 `none` 极速收尾），CLI
+    `--reasoning-effort` 与环境变量 `REASONING_EFFORT` 仍具最高优先级。
+- **`wordpress-fast-critic` / `wordpress-fast-reviewer`
+  反误报规则加固（`reference/core/prompts.py`）**：
+  - 针对真实插件审计中出现的典型误报新增 3 条硬规则：驳回「低权限用户拿自己 `wp_create_nonce()` 跨用户 CSRF 管理员」（WP
+    Nonce 绑定 `user_id` + `session_token`）、驳回「仅凭固定前缀
+    `do_action('plugin_prefix_' . $action)` 路由即宣称 RCE 而无具体高危注册回调」、驳回「带 Nonce /
+    一次性 Transient 令牌 / 状态白名单的公开日志或遥测上报端点」。
+
 ### WP-Mantis v2 高速入口中心化审计架构：`workflow.wordpress.fast.json` 与零 Token 确定性 PHP 提取器（2026-12-26）
 
 - **零 LLM Token 确定性 PHP 攻击面提取与风险分层打包（`reference/core/wp_fast_extractor.py`）**：

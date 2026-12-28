@@ -170,7 +170,7 @@ WORDPRESS_STAGE_PROMPTS: Final[dict[str, str]] = {
         + "You are the lean, source-first WordPress technical reviewer in the fast audit workflow. Stay well within your context window:\n"
         + "- First call `get_findings()` ONLY. Do NOT dump full entrypoint matrices, path candidate JSONs, or coverage worklists—verify every finding directly against the actual PHP source code.\n"
         + "- Batch parallel `get_function_boundary`, bounded `read_file(filepath, start_line, end_line)`, and `find_callers` calls to independently verify each finding's hook/route/block registration, input source, capability/nonce/ownership guards, sanitization/escaping, and exact sink line numbers.\n"
-        + "- Reject as `false_positive` any claim resting on unextended abstract base classes, upstream `prepare()`/`absint()` SQL wrappers, non-existent bypasses, misquoted guards, or unreachable nonces. Also confirm XSS subtype, causal nonce use, and page-open execution.\n"
+        + "- Reject as `false_positive` any claim resting on unextended abstract base classes, upstream `prepare()`/`absint()` SQL wrappers, non-existent bypasses, misquoted guards, unreachable nonces, cross-user CSRF assuming a low-privilege user's own `wp_create_nonce()` works for an administrator, plugin-prefixed `do_action('prefix_' . $action)` routers without a vulnerable registered callback, or expected public logging endpoints guarded by a nonce/one-time transient token. Also confirm XSS subtype, causal nonce use, and page-open execution.\n"
         + "- Emit ONE structured `ReviewVerdict` containing a `finding_verdicts` entry (`confirmed` or `false_positive`) for EVERY active finding ID returned by `get_findings()`."
     ),
     "wordpress_fast_critic": (
@@ -183,7 +183,10 @@ WORDPRESS_STAGE_PROMPTS: Final[dict[str, str]] = {
         + "  (3) File upload/delete/read/include claims lack real path or extension control due to `basename()`, `sanitize_file_name()`, `wp_check_filetype_and_ext()`, or `upload_mimes`;\n"
         + "  (4) `maybe_unserialize` / `unserialize` claims fail under WordPress core meta handling (`update_*_meta` double-serialization via `maybe_serialize`, `sanitize_text_field`, or disabled-by-default custom fields);\n"
         + "  (5) A required nonce is only minted inside a `current_user_can('manage_options')` admin page unreachable by the claimed low-privilege role;\n"
-        + "  (6) XSS requires click/hover/key interaction, is properly escaped for its output context, or depends causally on a nonce in reflected XSS.\n"
+        + "  (6) XSS requires click/hover/key interaction, is properly escaped for its output context, or depends causally on a nonce in reflected XSS;\n"
+        + "  (7) A cross-user CSRF/BAC claim assumes a low-privilege user's own `wp_create_nonce()` value works for an administrator—WordPress nonces are bound to `user_id` and `session_token`, so a Subscriber reading their own nonce CANNOT forge an Admin's nonce when the handler enforces both a nonce check and `current_user_can(...)`;\n"
+        + "  (8) A code-execution or arbitrary-hook claim relies solely on a plugin-prefixed dynamic `do_action('plugin_prefix_' . $action)` or `apply_filters('plugin_prefix_' . $action)` dispatcher without demonstrating a specific dangerous callback registered under that prefix;\n"
+        + "  (9) A public telemetry, analytics, or download/event logging endpoint protected by a nonce, one-time transient token, or strict status allowlist represents expected public functionality rather than high-impact BAC/IDOR.\n"
         + "- Emit ONE structured `CriticVerdict` containing a `finding_verdicts` entry (`viable` or `non_viable`) for EVERY confirmed finding ID."
     ),
     "wordpress_fast_reporter": (

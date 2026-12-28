@@ -572,6 +572,100 @@ class FastPipelineIntegrationTests(unittest.TestCase):
             self.assertEqual(by_id["critic"]["model"], "openai/deepseek-v4-pro")
             self.assertNotIn("model", by_id["deduplicator"])
 
+    def test_deepseek_v4_1_reasoning_effort_and_node_reasoning_overlay(self):
+        from core.config import get_llm_kwargs, is_deepseek_v4_1_model, is_non_reasoning_deepseek_model
+        from core.graph_loader import load_workflow_from_json
+        from core.prompts import get_stage_prompt
+
+        self.assertTrue(is_deepseek_v4_1_model("openai/deepseekV4.1-flash"))
+        self.assertTrue(is_deepseek_v4_1_model("openai/deepseek-v4.1-flash"))
+        self.assertFalse(is_non_reasoning_deepseek_model("openai/deepseekV4.1-flash"))
+        self.assertTrue(is_non_reasoning_deepseek_model("deepseek/deepseek-v4.1-flash-1017"))
+
+        # medium -> low (DeepSeek V4.1 rejects "medium" with HTTP 400)
+        _, kw_med = get_llm_kwargs(
+            model_id="openai/deepseekV4.1-flash",
+            default_model="openai/deepseekV4.1-flash",
+            default_reasoning_effort="medium",
+            default_timeout=10,
+        )
+        self.assertEqual(kw_med.get("reasoning_effort"), "low")
+        self.assertEqual(kw_med.get("allowed_openai_params"), ["reasoning_effort"])
+
+        # high stays high; none omits reasoning_effort
+        _, kw_high = get_llm_kwargs(
+            model_id="openai/deepseekV4.1-flash",
+            default_model="openai/deepseekV4.1-flash",
+            reasoning_effort="high",
+            default_timeout=10,
+        )
+        self.assertEqual(kw_high.get("reasoning_effort"), "high")
+        self.assertEqual(kw_high.get("allowed_openai_params"), ["reasoning_effort"])
+
+        _, kw_none = get_llm_kwargs(
+            model_id="openai/deepseekV4.1-flash",
+            default_model="openai/deepseekV4.1-flash",
+            reasoning_effort="none",
+            default_timeout=10,
+        )
+        self.assertNotIn("reasoning_effort", kw_none)
+
+        # Per-node local overlay config.node_reasoning_effort overrides blanket local reasoning_effort
+        with tempfile.TemporaryDirectory(prefix="wp-effort-ov-") as tmp:
+            tmp_path = Path(tmp)
+            base_wf = tmp_path / "workflow.wordpress.fast.json"
+            base_wf.write_text((ROOT / "workflow.wordpress.fast.json").read_text(encoding="utf-8"), encoding="utf-8")
+            local_ov = tmp_path / "workflow.wordpress.fast.local.json"
+            local_ov.write_text(
+                json.dumps({
+                    "config": {
+                        "default_model": "openai/deepseekV4.1-flash",
+                        "api_base": "https://example.invalid/v1",
+                        "reasoning_effort": "low",
+                        "node_reasoning_effort": {
+                            "wp_deep_auditor": "low",
+                            "reviewer": "high",
+                            "critic": "high",
+                            "deduplicator": "none",
+                            "calibrator": "none",
+                            "reporter": "none",
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+            def _agents_of(workflow):
+                out = {}
+                for e in workflow.edges:
+                    for end in (e.from_node, e.to_node):
+                        ag = getattr(end, "agent", end)
+                        if ag is not None and hasattr(ag, "model"):
+                            out[ag.name] = ag
+                return out
+
+            wf, _ = load_workflow_from_json(str(base_wf), load_local=True)
+            agents = _agents_of(wf)
+            self.assertEqual(agents["wp_deep_auditor"].model._additional_args.get("reasoning_effort"), "low")
+            self.assertEqual(agents["reviewer"].model._additional_args.get("reasoning_effort"), "high")
+            self.assertEqual(agents["critic"].model._additional_args.get("reasoning_effort"), "high")
+            self.assertNotIn("reasoning_effort", agents["deduplicator"].model._additional_args)
+            self.assertNotIn("reasoning_effort", agents["reporter"].model._additional_args)
+
+            # CLI --reasoning-effort still wins over local node_reasoning_effort
+            wf_cli, _ = load_workflow_from_json(
+                str(base_wf),
+                load_local=True,
+                reasoning_effort_override="high",
+            )
+            agents_cli = _agents_of(wf_cli)
+            self.assertEqual(agents_cli["deduplicator"].model._additional_args.get("reasoning_effort"), "high")
+
+        # Anti-FP critic prompt rules present
+        crit_prompt = get_stage_prompt("critic", "wordpress-fast-critic")
+        self.assertIn("session_token", crit_prompt)
+        self.assertIn("plugin_prefix_", crit_prompt)
+        self.assertIn("one-time transient token", crit_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

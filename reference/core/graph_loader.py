@@ -5004,6 +5004,7 @@ def load_raw_workflow_with_overlay(json_path: str, load_local: bool = True) -> t
         ),
         "local_timeout_set": False,
         "local_reasoning_effort": None,
+        "local_node_reasoning_effort": {},
         "base_trigger_was_shipped_default": (
             os.path.basename(abs_json) == "workflow.json"
             and base_cfg.get("context_editing_trigger_tokens") == 180000
@@ -5094,6 +5095,26 @@ def load_raw_workflow_with_overlay(json_path: str, load_local: bool = True) -> t
                             ov_model = node_models_map.get(nid)
                             if isinstance(ov_model, str) and ov_model.strip():
                                 n_item["model"] = ov_model.strip()
+                # Apply per-node reasoning_effort overrides from
+                # config.node_reasoning_effort (e.g. high on reviewer/critic,
+                # low on wp_deep_auditor, none on deduplicator/reporter).
+                node_efforts_map = (
+                    (raw_json.get("config") or {}).get("node_reasoning_effort")
+                    if isinstance(raw_json.get("config"), dict)
+                    else None
+                )
+                if isinstance(node_efforts_map, dict) and isinstance(raw_json.get("nodes"), list):
+                    cleaned_node_efforts: dict[str, str] = {}
+                    for n_item in raw_json["nodes"]:
+                        if isinstance(n_item, dict):
+                            nid = str(n_item.get("id") or "")
+                            ov_eff = node_efforts_map.get(nid)
+                            if isinstance(ov_eff, str) and ov_eff.strip():
+                                eff_val = ov_eff.strip()
+                                n_item["reasoning_effort"] = eff_val
+                                cleaned_node_efforts[nid] = eff_val
+                    if cleaned_node_efforts:
+                        overlay_meta["local_node_reasoning_effort"] = cleaned_node_efforts
                 break
 
     raw_json["_overlay_meta"] = overlay_meta
@@ -5568,13 +5589,24 @@ def load_workflow_from_json(
             effective_node_timeout = (
                 timeout_override if timeout_override is not None else node_cfg.timeout
             )
-            # Operator-wide reasoning effort (CLI `--reasoning-effort`, env
-            # `REASONING_EFFORT`, or `workflow.local.json`) applies to EVERY node
-            # uniformly, so it beats depth-derived and per-node values without
-            # breaking prefix_group KV-cache parity. Otherwise the
-            # prefix_group-normalized (depth-aware) effort or the node's own
-            # workflow.json effort is used.
-            effective_node_effort = global_effort_override or effective_reasoning_effort
+            # Operator-wide reasoning effort (CLI `--reasoning-effort` or env
+            # `REASONING_EFFORT`) applies to EVERY node uniformly. When neither
+            # CLI nor env overrides effort, an explicit per-node local overlay
+            # (`config.node_reasoning_effort[node_id]`) takes precedence over
+            # the blanket `workflow.local.json` `reasoning_effort`, which in
+            # turn beats depth-derived and base workflow per-node values.
+            cli_or_env_effort = (
+                reasoning_effort_override
+                or (os.environ.get("REASONING_EFFORT") or "").strip()
+                or None
+            )
+            local_node_effort = (overlay_meta.get("local_node_reasoning_effort") or {}).get(node_id)
+            effective_node_effort = (
+                cli_or_env_effort
+                or local_node_effort
+                or global_effort_override
+                or effective_reasoning_effort
+            )
             llm_kwargs_resolver = functools.partial(
                 get_llm_kwargs,
                 node_cfg.model,

@@ -583,6 +583,18 @@ def is_versioned_reasoning_model(model: Any) -> bool:
     return bool(_VERSIONED_REASONING_FAMILY_RE.search(str(model or "").strip()))
 
 
+_DEEPSEEK_V4_1_RE = re.compile(
+    r"(?:^|[/:_-])(?:deepseek[-_.]?v4\.1|dsv41)(?:[-_.:]|$)",
+    re.IGNORECASE,
+)
+
+
+def is_deepseek_v4_1_model(model: Any) -> bool:
+    """True for DeepSeek V4.1 hybrid thinking models (e.g. ``openai/deepseekV4.1-flash``)
+    whose server accepts ``reasoning_effort`` in ``{low, high, xhigh, max}``."""
+    return bool(_DEEPSEEK_V4_1_RE.search(str(model or "").strip()))
+
+
 def is_non_reasoning_deepseek_model(model: Any) -> bool:
     """Whether a DeepSeek chat/flash model must not receive thinking flags.
 
@@ -591,11 +603,19 @@ def is_non_reasoning_deepseek_model(model: Any) -> bool:
     forwarded to that model, putting LiteLLM into DeepSeek thinking-mode even
     when the model returned ordinary chat content.  That produced the
     ``reasoning_content`` placeholder warning and polluted every later turn.
-    Explicit reasoning models such as ``deepseek-reasoner`` and ``deepseek-r1``
-    remain untouched.
+    Explicit reasoning models such as ``deepseek-reasoner`` and ``deepseek-r1``,
+    as well as OpenAI-compatible gateway DeepSeek V4.1 hybrid thinking models
+    (``openai/deepseekV4.1-flash``, ``openai/deepseek-v4.1-flash``), remain
+    reasoning-capable.
     """
     name = str(model or "").strip().lower()
-    return "deepseek" in name and not re.search(r"(?:reasoner|reasoning|deepseek-r1|(^|[-_/:])r1(?:[-_:.]|$))", name)
+    if "deepseek" not in name:
+        return False
+    if re.search(r"(?:reasoner|reasoning|deepseek-r1|(^|[-_/:])r1(?:[-_:.]|$))", name):
+        return False
+    if name.startswith("openai/") and is_deepseek_v4_1_model(name):
+        return False
+    return True
 
 
 def normalize_model_id(model_id: str) -> str:
@@ -5172,18 +5192,29 @@ def get_llm_kwargs(
             llm_kwargs.setdefault("num_retries", 0)
     if effort:
         clean_effort = str(effort).lower().strip()
-        if not is_claude_model(resolved_model) and clean_effort in ("xhigh", "max"):
+        is_ds_v41 = is_deepseek_v4_1_model(resolved_model)
+        if is_ds_v41:
+            # DeepSeek V4.1 servers reject "medium" and "none" with HTTP 400
+            # and accept only {low, high, xhigh, max}. Treat none/off/disabled
+            # as non-thinking (omit param) and normalize medium -> low.
+            if clean_effort in ("none", "off", "disabled"):
+                clean_effort = ""
+            elif clean_effort == "medium":
+                clean_effort = "low"
+        elif not is_claude_model(resolved_model) and clean_effort in ("xhigh", "max"):
             # Non-Claude providers (e.g. Gemini) top out at "high"; clamp
             # "xhigh"/"max" so high-depth profiles degrade gracefully instead
             # of triggering UnsupportedParamsError.
             clean_effort = "high"
-        llm_kwargs["reasoning_effort"] = clean_effort
-        if not is_claude_model(resolved_model) and (
-            is_versioned_reasoning_model(resolved_model)
-            or explicit_reasoning_effort
-            or bool(env_reasoning_effort)
-        ):
-            llm_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+        if clean_effort:
+            llm_kwargs["reasoning_effort"] = clean_effort
+            if not is_claude_model(resolved_model) and (
+                is_versioned_reasoning_model(resolved_model)
+                or is_ds_v41
+                or explicit_reasoning_effort
+                or bool(env_reasoning_effort)
+            ):
+                llm_kwargs["allowed_openai_params"] = ["reasoning_effort"]
     if raw_timeout is not None:
         try:
             timeout_val = float(raw_timeout)
